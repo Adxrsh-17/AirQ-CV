@@ -1,0 +1,84 @@
+# Python environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Credentials
+.env
+.env.*
+!.env.example
+.cdsapirc
+.adsapirc
+.netrc
+credentials*
+secrets*
+*token.json
+*.pem
+*.key
+*.pfx
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Datasets and caches
+data/
+datasets/
+raw/
+raw_data/
+downloads/
+cache/
+caches/
+*.nc
+*.nc4
+*.grib
+*.grib2
+*.grb
+*.h5
+*.hdf5
+*.tif
+*.tiff
+*.parquet
+*.npy
+
+# Model checkpoints
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.joblib
+*.safetensors
+checkpoints/
+
+# Research archives
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# Restricted scientific evidence
+restricted/
+protected/
+quarantine/
+custody/
+*collector_receipt*
+*protected_target*
+*institutional_request*
+*CHAT_HISTORY*
+
+# Runtime files
+*.log
+*.tmp
+*.part
