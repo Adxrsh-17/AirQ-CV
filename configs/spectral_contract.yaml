@@ -1,0 +1,136 @@
+# AirQ-CV Phase 0 Spectral & Supervision Contract (AIRQ_PLAN_v2.md)
+# Locked defaults per project scientific rules:
+#   - Sentinel-2 is the deliverable predictor input (no coords, place names, or per-pixel climatology).
+#   - Sentinel-5P is supervision label ONLY (never an input to deliverable models), signed values kept.
+#   - MODIS thermal emissivity (8.6/11/12 um) is permitted ONLY in a separate SO2 ablation.
+#   - WRI power-plant masks and wind vectors are evaluation/offline negative controls only.
+
+sentinel2:
+  scale_dn: 10000.0
+  processing_baseline_offset_threshold: 4.0
+  boa_offset_dn: 1000.0
+  l2a_source: "earth-search-aws sentinel-2-l2a"
+  l2a_bands:
+    - name: B1
+      asset: coastal
+      wavelength_nm: 443
+      resolution_m: 60
+      role: aerosol_and_land_context
+    - name: B2
+      asset: blue
+      wavelength_nm: 490
+      resolution_m: 10
+      role: surface_and_no2_wing
+    - name: B3
+      asset: green
+      wavelength_nm: 560
+      resolution_m: 10
+      role: surface_control
+    - name: B4
+      asset: red
+      wavelength_nm: 665
+      resolution_m: 10
+      role: haze_and_surface_control
+    - name: B5
+      asset: rededge1
+      wavelength_nm: 705
+      resolution_m: 20
+      role: vegetation_red_edge
+    - name: B6
+      asset: rededge2
+      wavelength_nm: 740
+      resolution_m: 20
+      role: vegetation_red_edge
+    - name: B7
+      asset: rededge3
+      wavelength_nm: 783
+      resolution_m: 20
+      role: vegetation_red_edge
+    - name: B8
+      asset: nir
+      wavelength_nm: 842
+      resolution_m: 10
+      role: nir_surface
+    - name: B8A
+      asset: nir08
+      wavelength_nm: 865
+      resolution_m: 20
+      role: narrow_nir
+    - name: B9
+      asset: nir09
+      wavelength_nm: 945
+      resolution_m: 60
+      role: water_vapour
+    - name: B11
+      asset: swir16
+      wavelength_nm: 1610
+      resolution_m: 20
+      role: urban_and_soil_control
+    - name: B12
+      asset: swir22
+      wavelength_nm: 2190
+      resolution_m: 20
+      role: urban_and_soil_control
+  l1c_source: "gcp-public-data-sentinel-2 MSIL1C"
+  l1c_bands:
+    - name: T1
+      source_band: B01
+      wavelength_nm: 443
+      role: direct_no2_absorption_peak
+    - name: T9
+      source_band: B09
+      wavelength_nm: 945
+      role: raw_water_vapour
+    - name: T10
+      source_band: B10
+      wavelength_nm: 1375
+      role: cirrus_screen
+  valid_scl_classes: [4, 5, 6, 7]
+
+modis_so2_ablation_only:
+  source: "planetary-computer modis-21A2-061"
+  bands: ["Emis_29", "Emis_31", "Emis_32"]
+  wavelength_um: [8.6, 11.0, 12.0]
+  allowed_in_main_s2_deliverable: false
+  allowed_in_separate_so2_ablation: true
+
+sentinel5p_supervision:
+  role: "supervision_label_only"
+  source: "meeo-s5p COGT RPRO/OFFL L2"
+  zero_is_invalid: false
+  preserve_negative_retrievals: true
+  qa_thresholds:
+    NO2: 0.70
+    CO: 0.50
+    SO2: 0.50
+  outlier_floors_mol_m2:
+    NO2: -0.0005
+    CO: -0.0010
+    SO2: -0.0050
+  legacy_defects_blocked:
+    - "GEE export .unmask(0.0).max(0.0) clamped negative SO2 to 0"
+    - "make_cache.py --zero_is_invalid 1 discarded x <= 0 (~50% SO2 missingness + upward bias)"
+    - "GEE R=8 L2A cache omitted L1C B01/B09/B10 and used ~600m downsampled L2A"
+
+evaluation_splits:
+  horizons_days: [0, 5, 15, 30, 60, 120]
+  n_country_folds: 5
+  locked_test_countries: ["IND"]
+  locked_test_fold: 0
+  border_buffer_km: 250.0
+  dev_end_yyyymmdd: 20241231
+  test_start_yyyymmdd: 20250101
+  forbidden_deliverable_features:
+    - lat
+    - lon
+    - latitude
+    - longitude
+    - country
+    - tile
+    - place
+    - climatology
+    - s5p
+    - weather
+    - era5
+    - blh
+    - wind
