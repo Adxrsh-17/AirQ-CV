@@ -1,0 +1,23 @@
+{
+  "id": "adarshpradeep17/airq-cv-unified-gpu",
+  "title": "AirQ-CV Unified GPU Pipeline (Phases 0-6)",
+  "code_file": "airq_final_gpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "antonioroger2/airq-cv-s2-tile-cache-v12",
+    "adarshpradeep17/airq-dualclock-cache",
+    "adarshpradeep17/tamil-nadu-sentinel2-sentinel5p-airquality"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}
