@@ -39,11 +39,8 @@ except ImportError:
 
 # Candidate import search paths (prioritizing active engine modules)
 _this_dir = os.path.dirname(os.path.abspath(__file__))
-_airq_dirs = [
-    _this_dir,
-    r"C:\Users\Adarsh_Pradeep\OneDrive\Desktop\4th Yr Sem 7\Project Phase 1\Projects\AirQ_DualClock",
-    os.path.join(_this_dir, "..", "AirQ_DualClock")
-]
+_env_root = os.environ.get("AIRQ_ROOT")
+_airq_dirs = [d for d in (_this_dir, _env_root, os.path.join(_this_dir, "..", "AirQ_DualClock")) if d]
 for _d in _airq_dirs:
     if os.path.exists(_d) and _d not in sys.path:
         sys.path.insert(0, _d)
@@ -141,30 +138,32 @@ class DualClockInferenceEngine:
     def _resolve_checkpoint(self, path):
         if path and os.path.exists(path) and os.path.getsize(path) > 1000000:
             return os.path.abspath(path)
+        env_ckpt = os.environ.get("AIRQ_CKPT")
         candidates = [
-            r"C:\Users\Adarsh_Pradeep\OneDrive\Desktop\4th Yr Sem 7\Project Phase 1\Projects\AirQ_DualClock\best.pt",
-            "../AirQ_DualClock/best.pt",
+            env_ckpt,
             "best.pt",
-            "runs/dcnet_main/best.pt",
-            "../AirQ_DualClock/runs/dcnet_main/best.pt",
-            "../AirQ_DualClock/kaggle_final_output/runs/dcnet_kaggle/best.pt"
+            "runs/dcnet_all_C_s0/best.pt",
+            "../AirQ_DualClock/best.pt",
+            "../AirQ_DualClock/runs/dcnet_all_C_s0/best.pt",
+            "../AirQ_DualClock/kaggle_final_output/runs/dcnet_kaggle/best.pt",
         ]
         for c in candidates:
-            if os.path.exists(c) and os.path.getsize(c) > 1000000:
+            if c and os.path.exists(c) and os.path.getsize(c) > 1000000:
                 return os.path.abspath(c)
         return None
 
     def _resolve_cache(self, path):
         if path and os.path.exists(path) and os.path.exists(os.path.join(path, "meta.json")):
             return os.path.abspath(path)
+        env_cache = os.environ.get("AIRQ_CACHE")
         candidates = [
-            r"C:\Users\Adarsh_Pradeep\OneDrive\Desktop\4th Yr Sem 7\Project Phase 1\Projects\AirQ_DualClock\cache",
-            "../AirQ_DualClock/cache",
+            env_cache,
             "cache",
-            "../cache"
+            "../cache",
+            "../AirQ_DualClock/cache",
         ]
         for c in candidates:
-            if os.path.exists(c) and os.path.exists(os.path.join(c, "meta.json")):
+            if c and os.path.exists(c) and os.path.exists(os.path.join(c, "meta.json")):
                 return os.path.abspath(c)
         return path or "cache"
 
@@ -553,8 +552,7 @@ def render_dashboard(engine, split_label, sample_idx, horizon_label, poll_name, 
         vmax = max(vmin + 1e-6, min(vmax, 0.001))
 
     # Dynamic Colormaps with distinct slate tint (#111827) for missing / cloud pixels
-    plot_cmap = matplotlib.colormaps[color_palette].copy()
-    plot_cmap.set_bad(color="#111827")
+    plot_cmap = matplotlib.colormaps[color_palette].with_extremes(bad="#111827")
 
     # Determine panels to plot
     n_cols = 2
@@ -653,8 +651,7 @@ def render_dashboard(engine, split_label, sample_idx, horizon_label, poll_name, 
     if show_diff:
         ax4 = fig.add_subplot(gs[0, curr_col])
         ax4.set_facecolor("#000000")
-        diff_cmap = matplotlib.colormaps["bwr"].copy()
-        diff_cmap.set_bad(color="#111827")
+        diff_cmap = matplotlib.colormaps["bwr"].with_extremes(bad="#111827")
         if has_gt:
             diff = (q50 - y_true) * p_info["mult"]
             diff_finite = diff[np.isfinite(diff)]
@@ -690,9 +687,10 @@ def render_dashboard(engine, split_label, sample_idx, horizon_label, poll_name, 
         cb5.set_label("NDBI Index [-1, 1]", color="#aaaaaa", fontsize=8)
 
     # Overall Supertitle
+    mode_tag = "LIVE MODEL" if engine.is_live else "SIMULATED DEMO - NO MODEL/CACHE LOADED"
     fig.suptitle(
-        f"AirQ-CV | {p_info['name']} ({poll_name}) | Origin: {res['origin_date']}  -->  Target: {res['target_date']} ({horizon_label})",
-        color="#ffffff", fontsize=13, fontweight="bold", y=0.97
+        f"AirQ-CV [{mode_tag}] | {p_info['name']} ({poll_name}) | Origin: {res['origin_date']}  -->  Target: {res['target_date']} ({horizon_label})",
+        color="#ffffff", fontsize=12.5, fontweight="bold", y=0.97
     )
 
     buf = io.BytesIO()
@@ -715,10 +713,13 @@ def render_dashboard(engine, split_label, sample_idx, horizon_label, poll_name, 
         status_tag = f"<span style='background: #374151; color: #d1d5db; padding: 3px 8px; border-radius: 4px; font-weight: 600; font-size: 11px;'>[HEAVY CLOUD DECK &bull; {pct_cloud:.0f}% OCCLUDED]</span>"
         diag_alert = f"> **Dense Cloud Deck:** Optical satellite penetration is severely restricted by dense cloud cover ({pct_cloud:.1f}% occluded). DC-Net maintains continuous synoptic forecasting across all land surface cells."
 
-    # Robust model display metrics
-    disp_r2 = f"{b_r2:.3f}"
-    disp_r = f"{b_r:.3f}"
-    disp_cov = f"{inside_cov:.1f}%" if has_gt else f"{b_cov:.1f}%"
+    # Robust model display metrics (live computed when GT exists; explicitly marked otherwise)
+    if not engine.is_live:
+        status_tag = "<span style='background: #7f1d1d; color: #fecaca; padding: 3px 8px; border-radius: 4px; font-weight: 600; font-size: 11px;'>[SIMULATED DEMO &bull; NO CHECKPOINT/CACHE LOADED]</span>"
+        diag_alert = "> **Simulation Mode Active:** Neither a trained checkpoint (`best.pt`) nor a satellite cache directory was found. Displaying calibrated synthetic demo fields only; pass `--ckpt` and `--cache` for real model predictions."
+    disp_r2 = f"{r2:.3f}" if (engine.is_live and has_gt) else f"{b_r2:.3f} (Ref)"
+    disp_r = f"{r_corr:.3f}" if (engine.is_live and has_gt) else f"{b_r:.3f} (Ref)"
+    disp_cov = f"{inside_cov:.1f}%" if (engine.is_live and has_gt) else f"{b_cov:.1f}% (Ref)"
 
     metrics_md = f"""
 ### Dual-Clock Performance Scorecard ({poll_name} at +{h_days} Days)
