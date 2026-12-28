@@ -1,6 +1,7 @@
 """Phase 3 / Paper 3 (Funk et al., 2001): Extreme-init k-means + Clustered CMFsat weak gas plume detector."""
 
 from plumes.cmf import (
+    NO2_BLUE_SIGNATURE,
     ClusteredCMFModel,
     apply_clustered_cmf,
     evaluate_plume_controls,
@@ -12,6 +13,7 @@ from plumes.cmf import (
 )
 
 __all__ = [
+    "NO2_BLUE_SIGNATURE",
     "ClusteredCMFModel",
     "apply_clustered_cmf",
     "evaluate_plume_controls",
