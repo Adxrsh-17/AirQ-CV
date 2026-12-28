@@ -116,7 +116,7 @@ def region_slices(a, H5, W5):
         return None
     r0, r1, c0, c1 = max(r0, 0), min(r1, H5), max(c0, 0), min(c1, W5)
     if r1 - r0 < 4 or c1 - c0 < 4: print(f"[bbox] box rows {r0}:{r1} cols {c0}:{c1} too small / outside grid; skipping."); return None
-    print(f"[bbox] evaluation box rows {r0}:{r1} x cols {c0}:{c1} = {r1 - r0}x{c1 - c0} cells (~{(r1 - r0) * 5.5:.0f} x {(c1 - c0) * 5.5:.0f} km)")
+    print(f"[bbox] evaluation box rows {r0}:{r1} x cols {c0}:{c1} = {r1 - r0}x{c1 - c0} cells (~{(r1 - r0) * a.px_km:.0f} x {(c1 - c0) * a.px_km:.0f} km)")
     return slice(r0, r1), slice(c0, c1)
 
 
@@ -127,7 +127,7 @@ def main():
     ap.add_argument("--cache", required=True)
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--out", default="runs/dcnet_eval")
-    ap.add_argument("--px_km", type=float, default=5.5, help="S5P grid spacing in km (centroid error)")
+    ap.add_argument("--px_km", type=float, default=5.0, help="S5P export grid spacing in km (~5000 m / 0.0449 deg)")
     ap.add_argument("--n_boot", type=int, default=1000)
     ap.add_argument("--tag", default="")
     ap.add_argument("--bbox", default="kongu", help="'kongu' (Coimbatore+Palakkad+Tiruppur+Erode+Salem+Namakkal), 'none', or lon0,lat0,lon1,lat1")
