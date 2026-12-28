@@ -75,24 +75,24 @@ from shortcuts.benchmark import FEATURE_NAMES_S2_AUX
 
 
 CURATED_PLACES = [
-    # Locked IND (Tamil Nadu + India plants/urban; strictly held out from tuning)
-    ("TN_Neyveli", "IND", 11.570, 79.450),
-    ("TN_Mettur", "IND", 11.770, 77.814),
-    ("TN_Chennai", "IND", 13.100, 80.250),
-    ("IND_Vindhyachal", "IND", 24.098, 82.672),
-    # Non-India multi-climate dev + validation tiles (plants & background)
+    # Interleaved non-India dev/val countries first alongside locked IND/TN so mixed-country
+    # coverage is guaranteed even under partial time budgets.
     ("plant_Riyadh", "SAU", 24.950, 47.065),
-    ("clean_SAU", "SAU", 24.200, 45.800),
     ("plant_Matimba", "ZAF", -23.668, 27.613),
-    ("clean_ZAF", "ZAF", -25.100, 26.200),
     ("plant_Janschwalde", "DEU", 51.835, 14.460),
-    ("clean_DEU", "DEU", 48.900, 10.900),
+    ("TN_Neyveli", "IND", 11.570, 79.450),
     ("plant_Scherer", "USA", 33.060, -83.805),
-    ("clean_USA", "USA", 39.200, -89.500),
     ("plant_Tuoketuo", "CHN", 40.214, 111.358),
-    ("clean_CHN", "CHN", 30.800, 114.900),
     ("urban_BRA", "BRA", -23.550, -46.630),
+    ("TN_Mettur", "IND", 11.770, 77.814),
+    ("clean_SAU", "SAU", 24.200, 45.800),
+    ("clean_ZAF", "ZAF", -25.100, 26.200),
+    ("clean_DEU", "DEU", 48.900, 10.900),
+    ("TN_Chennai", "IND", 13.100, 80.250),
+    ("clean_USA", "USA", 39.200, -89.500),
+    ("clean_CHN", "CHN", 30.800, 114.900),
     ("clean_BRA", "BRA", -15.800, -47.900),
+    ("IND_Vindhyachal", "IND", 24.098, 82.672),
 ]
 
 
@@ -128,15 +128,18 @@ def extract_curated_world_tiles(out_dir: str, nmax_scenes: int = 8, max_minutes:
     stop = time.time() + max_minutes * 60.0
 
     results = []
-    # Run sequentially or small pool to respect cloud rate limits cleanly
-    for idx, (kind, ctry, lat0, lon0) in enumerate(CURATED_PLACES):
-        if time.time() > stop:
-            print(f"[world] Time budget {max_minutes}m reached after {len(results)} tiles.", flush=True)
-            break
-        n, res = ns["world_tile"]((idx, kind, ctry, lat0, lon0, nmax_scenes, out_dir, th, stop, ()))
-        print(f"[world] {idx + 1}/{len(CURATED_PLACES)} {kind} ({ctry}) -> {res}", flush=True)
-        if isinstance(res, dict):
-            results.append(res)
+    # Extract 3 tiles in parallel (matching LandUse/scripts/world_extract.py)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(ns["world_tile"], (idx, kind, ctry, lat0, lon0, nmax_scenes, out_dir, th, stop, ()))
+            for idx, (kind, ctry, lat0, lon0) in enumerate(CURATED_PLACES)
+        ]
+        for fut in as_completed(futs):
+            n, res = fut.result()
+            kind, ctry = CURATED_PLACES[n][0], CURATED_PLACES[n][1]
+            print(f"[world] place={n + 1}/{len(CURATED_PLACES)} {kind} ({ctry}) -> {res}", flush=True)
+            if isinstance(res, dict):
+                results.append(res)
     return results
 
 
@@ -329,7 +332,7 @@ def run_plants_on_real_tiles(raw_tiles: list[dict]) -> dict:
             dets_by_date[d_idx] = boxes
             d_idx += 1
 
-    mined = mine_temporal_flickers(dets_by_date, image_sequence=None, conf_thresh=0.65, window=4, iou_thresh=0.20)
+    mined = mine_temporal_flickers(dets_by_date, image_sequence=None, conf_thresh=0.45, window=4, iou_thresh=0.20)
     X_hn = np.array([b.feature_vec for b in mined.hard_negatives if b.feature_vec is not None], dtype=np.float32) if mined.hard_negatives else None
     X_hp = np.array([b.feature_vec for b in mined.hard_positives if b.feature_vec is not None], dtype=np.float32) if mined.hard_positives else None
 
@@ -363,7 +366,7 @@ def main() -> int:
     inputs_info = inspect_kaggle_inputs()
     print(f"[Inputs] {inputs_info}", flush=True)
 
-    extracted = extract_curated_world_tiles(world_dir, nmax_scenes=8, max_minutes=15.0)
+    extracted = extract_curated_world_tiles(world_dir, nmax_scenes=6, max_minutes=28.0)
     data = load_real_world_stack(world_dir)
     if data is None:
         print("[ERROR] No real world tiles available; cannot run real satellite evaluation.", flush=True)
