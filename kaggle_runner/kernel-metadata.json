@@ -1,5 +1,5 @@
 {
-  "id": "adarshpradeep17/airq-cv-unified-gpu",
+  "id": "adarshpradeep17/airq-cv-unified-gpu-pipeline-phases-0-6",
   "title": "AirQ-CV Unified GPU Pipeline (Phases 0-6)",
   "code_file": "airq_final_gpu.py",
   "language": "python",
@@ -12,12 +12,9 @@
     "gpu"
   ],
   "dataset_sources": [
-    "antonioroger2/airq-cv-s2-tile-cache-v12",
-    "adarshpradeep17/airq-dualclock-cache",
-    "adarshpradeep17/tamil-nadu-sentinel2-sentinel5p-airquality"
+    "antonioroger2/airq-cv-s2-tile-cache-v12"
   ],
   "kernel_sources": [],
   "competition_sources": [],
-  "model_sources": [],
-  "machine_shape": "NvidiaTeslaT4"
+  "model_sources": []
 }
