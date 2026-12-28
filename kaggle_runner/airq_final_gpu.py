@@ -6,7 +6,7 @@ import sys
 
 BRANCH = "main"
 REPO_URL = "https://github.com/Adxrsh-17/AirQ-CV.git"
-WORKDIR = "/kaggle/working/AirQ-CV"
+WORKDIR = "/tmp/AirQ-CV"
 
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyyaml", "rasterio", "pyproj", "lightgbm", "scikit-learn"])
 
