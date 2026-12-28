@@ -1,0 +1,10 @@
+[project]
+name = "airq-cv"
+version = "0.2.0"
+description = "Satellite-driven multi-pollutant forecasting and Sentinel-2 spectral analysis over Tamil Nadu"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
