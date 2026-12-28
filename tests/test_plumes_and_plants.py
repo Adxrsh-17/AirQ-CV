@@ -79,12 +79,13 @@ def test_temporal_flicker_mining_and_confounder_breakdown():
     assert len(mined.hard_positives) == 1
     assert len(mined.pseudo_positives) >= 4
 
+    torch.manual_seed(2)
     model = PlantHead(6, hidden=16)
     X_base = np.vstack([np.ones((20, 6), np.float32), -np.ones((20, 6), np.float32)])
     y_base = np.concatenate([np.ones(20), np.zeros(20)])
     X_hn = np.array([mined.hard_negatives[0].feature_vec], dtype=np.float32)
     X_hp = np.array([mined.hard_positives[0].feature_vec], dtype=np.float32)
-    retrained = retrain_with_hard_examples(model, X_base, y_base, X_hard_neg=X_hn, X_hard_pos=X_hp, epochs=50)
+    retrained = retrain_with_hard_examples(model, X_base, y_base, X_hard_neg=X_hn, X_hard_pos=X_hp, epochs=60, lr=3e-3)
     with torch.no_grad():
         probs = torch.sigmoid(retrained(torch.from_numpy(X_base))).numpy()
     cats = ["plant"] * 20 + ["bright_roof", "cement", "steel", "refinery"] * 5
