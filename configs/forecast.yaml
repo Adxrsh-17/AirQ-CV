@@ -1,0 +1,64 @@
+# Forecasting configuration (Forecasting/PLAN.md). Data rules come from configs/data.yaml.
+outputs: Forecasting/results          # one sub-folder per phase
+seed: 0
+
+horizon: 30                           # task B: 30 windows x 5 days = 150 days
+short_lead: 1                         # task A: next 5-day window
+
+climatology:
+  harmonics: 3
+  ridge: 1.0e-3
+  min_obs: 20
+
+persistence:
+  max_lookback: 3                     # use the last valid value from up to 3 windows back, else climatology
+
+intervals:
+  quantiles: [0.1, 0.9]               # 80 % central interval
+  crps_samples: 400                   # residual samples per (gas, lead) for the empirical CRPS
+
+bootstrap:
+  block: 6                            # consecutive origins per block (30 days), for serial dependence
+  n: 1000
+
+forecastability:
+  max_lag: 30
+  permutation_n: 2000
+  permutation_block: 3                # 3x3-pixel spatial blocks for the NDBI-NO2 permutation test
+
+# F2 learned models (Forecasting/PLAN.md). One model per gas, pooled over pixels. Task B adds lead as a feature.
+f2:
+  min_origin: 17                      # origins need 18 windows of history for the longest trailing mean
+  lags: 6                             # own-pixel anomaly lags 0..5
+  neighbour_lags: 3
+  trailing: [6, 12, 18]               # trailing-mean windows (30/60/90 days) for area and pixel anomalies
+  other_gases: false                  # F0: cross-gas partial r <= 0.026, so off by default (F4 ablation turns it on)
+  lightgbm:
+    objective: regression
+    learning_rate: 0.05
+    num_leaves: 15
+    min_data_in_leaf: 500
+    feature_fraction: 0.8
+    bagging_fraction: 0.8
+    bagging_freq: 1
+    lambda_l2: 1.0
+    max_rounds: 1500
+    early_stopping: 50                # on validation 2023 (so validation scores are optimistic; 2024 decides)
+  ridge_alphas: [0.1, 1, 10, 100, 1000, 10000]
+  exclude_2020q2: ["2020-04-01", "2020-06-30"]   # lockdown check on the long-persistence signal
+
+# F5 frozen choice (Forecasting/REPORT.md, F4 "Revised model choice"); do NOT change after seeing 2024.
+# Each entry: [first_lead, last_lead, component]. Components: climatology, damped, ridgeB (F2 task-B Ridge),
+# ridgeA (F2 task-A Ridge), lgbmA (F2 task-A LightGBM). Hyperparameters come from F2 training_info.csv.
+final:
+  frozen:
+    NO2: [[1, 1, damped], [2, 6, ridgeB], [7, 30, climatology]]
+    CO: [[1, 1, damped], [2, 30, climatology]]
+    SO2: [[1, 30, climatology]]
+  alternatives:                       # scored once on 2024 for the record; never used for the outlook
+    NO2: [ridgeA, ridgeB]
+    CO: [lgbmA]
+  test_year: 2024
+  hotspots:                           # outlook series at the pixel containing these hubs (configs/data.yaml)
+    - [NO2, Manali/CPCL]
+    - [SO2, Ennore TPS/Port]

@@ -18,11 +18,14 @@ venv/
 ENV/
 
 # Large Datasets & Binary Satellite Rasters / Tensors (>100MB / Multi-GB)
+Dataset/
+data/
 data/raw/
 data/processed/s2_composites/
 data/processed/s5p_composites/
 cache/
 **/cache/
+.ipynb_checkpoints/
 *.zip
 *.tar.gz
 *.tif
@@ -32,16 +35,30 @@ cache/
 *.npy
 *.npz
 
-# Runs: exclude large weights/caches but allow benchmark metrics/jsons
+# Runs and generated outputs
+outputs/
 runs/**/*.pt
 runs/**/*.pth
 runs/**/*.npy
 runs/**/checkpoints/
+Data Analysis/results/
+Forecasting/results/*
+!Forecasting/results/F5_final/
+Forecasting/results/F5_final/*
+!Forecasting/results/F5_final/TEST_SCORED.json
+!Forecasting/results/F5_final/test_summary.csv
+!Forecasting/results/F5_final/test_metrics_by_lead.csv
+!Forecasting/results/F5_final/fig_test_2024_by_lead.png
+!Forecasting/results/F5_final/outlook_2025/
+tools/outputs/
 
-# OS and Editor files
+# OS, Editor, and AI scratch files
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 kaggle_out/
 kaggle_out2/
+CLAUDE.md
+CLAUDE.local.md
+.claude/
