@@ -1,6 +1,6 @@
 {
-  "id": "adarshpradeep17/airq-cv-unified-gpu-pipeline-phases-0-6",
-  "title": "AirQ-CV Unified GPU Pipeline (Phases 0-6)",
+  "id": "adarshpradeep17/airq-cv-final-gpu-run",
+  "title": "airq-cv-final-gpu-run",
   "code_file": "airq_final_gpu.py",
   "language": "python",
   "kernel_type": "script",
@@ -11,10 +11,9 @@
   "keywords": [
     "gpu"
   ],
-  "dataset_sources": [
-    "antonioroger2/airq-cv-s2-tile-cache-v12"
-  ],
+  "dataset_sources": [],
   "kernel_sources": [],
   "competition_sources": [],
-  "model_sources": []
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
 }
