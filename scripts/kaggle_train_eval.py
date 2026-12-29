@@ -52,7 +52,7 @@ from phase0.baselines import (
     season_basis,
 )
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
-from phase0.splits import build_split_assignments
+from phase0.splits import build_split_assignments, validate_strict_locked_splits
 from plants import (
     DetectionBox,
     evaluate_plant_detection,
@@ -312,7 +312,7 @@ def main() -> int:
         flush=True,
     )
 
-    # Phase 0 locked splits (IND strictly held out in test_fold = 0; 250km border buffer)
+    # Phase 0 strict locked splits (IND/TN strictly held out in test_fold=0; zero test/val fallbacks)
     splits = build_split_assignments(
         countries=data["countries"],
         lat=data["lat"],
@@ -324,18 +324,20 @@ def main() -> int:
         test_fold=0,
         buffer_km=250.0,
     )
-    # Also evaluate locked IND across all available dates when IND test-time scenes >= 8
-    ind_mask = (data["countries"] == "IND")
+    validate_strict_locked_splits(
+        splits,
+        data["countries"],
+        lat=data["lat"],
+        lon=data["lon"],
+        require_india=True,
+        require_tamil_nadu=True,
+        min_locked_test=1,
+        min_val=4,
+        min_train=12,
+    )
     tr = splits["train"]
     va = splits["val"]
-    te = splits["locked_test"] if splits["locked_test"].sum() >= 8 else ind_mask
-    if va.sum() < 4:
-        # Fallback if dev countries collapsed into one fold: split non-IND tiles deterministically
-        non_ind = ~ind_mask
-        u_non = sorted(set(data["tile_ids"][non_ind]))
-        val_t = set(u_non[: max(1, len(u_non) // 4)])
-        va = non_ind & np.asarray([t in val_t for t in data["tile_ids"]])
-        tr = non_ind & (~va)
+    te = splits["locked_test"]
 
     X, Y, days = data["X"], data["Y"], data["days"]
     fnames = data["feature_names"]

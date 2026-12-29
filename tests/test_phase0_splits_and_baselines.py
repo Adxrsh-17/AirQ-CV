@@ -10,6 +10,7 @@ from phase0.splits import (
     make_country_folds,
     spatial_buffer_mask,
     temporal_split_mask,
+    validate_strict_locked_splits,
 )
 from phase0.baselines import (
     HORIZONS_DAYS,
@@ -124,3 +125,29 @@ def test_baselines_and_paired_tile_bootstrap_protocol():
 
     boot = paired_tile_block_bootstrap(y_true[te], p_lgb, p_season, tile_ids[te], n_boot=200)
     assert boot["delta_r2_lo"] > 0.0 and boot["skill_lo"] > 0.0
+
+
+def test_validate_strict_locked_splits_raises_when_missing_ind_tn_or_val():
+    c_no_ind = np.array(["SAU", "ZAF", "DEU", "USA"])
+    lats = np.array([24.9, -23.6, 51.8, 33.0])
+    lons = np.array([47.0, 27.6, 14.4, -83.8])
+    days = np.array([20230101, 20230101, 20230101, 20230101])
+    sp = build_split_assignments(c_no_ind, lats, lons, days=days, val_fold=1)
+    with pytest.raises(RuntimeError, match="Missing locked India"):
+        validate_strict_locked_splits(sp, c_no_ind, lats, lons)
+
+    c_no_tn = np.array(["IND", "SAU", "ZAF", "DEU"])
+    lats_no_tn = np.array([24.1, 24.9, -23.6, 51.8])
+    lons_no_tn = np.array([82.6, 47.0, 27.6, 14.4])
+    days_ind = np.array([20250601, 20230101, 20230101, 20230101])
+    sp2 = build_split_assignments(c_no_tn, lats_no_tn, lons_no_tn, days=days_ind, val_fold=1)
+    with pytest.raises(RuntimeError, match="Missing locked Tamil Nadu"):
+        validate_strict_locked_splits(sp2, c_no_tn, lats_no_tn, lons_no_tn)
+
+    c_tn = np.array(["IND", "SAU", "ZAF"])
+    lats_tn = np.array([11.5, 24.9, -23.6])
+    lons_tn = np.array([79.4, 47.0, 27.6])
+    days_empty_val = np.array([20250601, 20230101, 20230101])
+    sp3 = build_split_assignments(c_tn, lats_tn, lons_tn, days=days_empty_val, n_folds=5, val_fold=4)
+    with pytest.raises(RuntimeError, match="Validation split"):
+        validate_strict_locked_splits(sp3, c_tn, lats_tn, lons_tn)

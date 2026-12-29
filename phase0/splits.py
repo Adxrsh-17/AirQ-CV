@@ -158,3 +158,41 @@ def build_split_assignments(
         "forward_test": forward_test_mask,
         "excluded_buffer": near_locked | near_val,
     }
+
+
+def validate_strict_locked_splits(
+    splits: dict[str, np.ndarray],
+    countries: Sequence[str],
+    lat: Sequence[float] | None = None,
+    lon: Sequence[float] | None = None,
+    require_india: bool = True,
+    require_tamil_nadu: bool = True,
+    min_locked_test: int = 1,
+    min_val: int = 1,
+    min_train: int = 1,
+) -> None:
+    """
+    Fail loudly if locked India/TN test data or validation split is missing.
+    Never allow fallback to non-IND test folds or random/ad-hoc validation slicing.
+    """
+    c_arr = np.asarray(countries, dtype=str)
+    if require_india and not np.any(c_arr == "IND"):
+        raise RuntimeError("Missing locked India ('IND') test data; refusing fallback to non-IND test folds.")
+    if require_tamil_nadu and lat is not None and lon is not None:
+        lat_a = np.asarray(lat, dtype=np.float64)
+        lon_a = np.asarray(lon, dtype=np.float64)
+        has_tn = bool(np.any((c_arr == "IND") & (lat_a >= 8.0) & (lat_a <= 13.6) & (lon_a >= 76.2) & (lon_a <= 80.5)))
+        if not has_tn:
+            raise RuntimeError("Missing locked Tamil Nadu test tiles inside India; refusing non-TN test fallback.")
+    if int(np.sum(splits["locked_test"])) < int(min_locked_test):
+        raise RuntimeError(
+            f"Locked IND test split has only {int(np.sum(splits['locked_test']))} samples (< {min_locked_test}); refusing fallback."
+        )
+    if int(np.sum(splits["val"])) < int(min_val):
+        raise RuntimeError(
+            f"Validation split has only {int(np.sum(splits['val']))} samples (< {min_val}); refusing random/ad-hoc validation fallback."
+        )
+    if int(np.sum(splits["train"])) < int(min_train):
+        raise RuntimeError(
+            f"Training split has only {int(np.sum(splits['train']))} samples (< {min_train})."
+        )
