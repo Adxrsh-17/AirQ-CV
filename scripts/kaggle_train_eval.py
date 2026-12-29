@@ -265,91 +265,26 @@ def run_plumes_on_real_tiles(raw_tiles: list[dict]) -> dict:
 
 
 def run_plants_on_real_tiles(raw_tiles: list[dict]) -> dict:
-    """Apply Jin et al. (2018) temporal-flicker mining across real 20x20 grid cells of tiles."""
-    # Build per-date cell-level feature vectors & WRI plant labels (P >= 500 MW evaluation ground truth)
-    X_cells, y_cells, tile_names = [], [], []
-    dets_by_date: dict[int, list[DetectionBox]] = {}
-    date_counter = 0
-
-    for t in raw_tiles:
-        T_len = t["X"].shape[0]
-        if T_len < 4:
-            continue
-        # Pool 320x320 -> 20x20 grid (16x16 per cell) across all 15 bands
-        x16 = t["X"].reshape(T_len, 15, 20, 16, 20, 16).mean(axis=(3, 5)).astype(np.float32) / 10000.0
-        p_cell = (t["P"] >= 500.0).astype(np.int64)  # (20, 20)
-        for ti in range(T_len):
-            fv = x16[ti].reshape(15, 400).T  # (400, 15)
-            X_cells.append(fv)
-            y_cells.append(p_cell.ravel())
-            tile_names.extend([t["tile"]] * 400)
-            date_counter += 1
-
-    if not X_cells or sum(int(y.sum()) for y in y_cells) == 0:
-        return {"status": "skipped_no_positive_plant_cells"}
-
-    X_all = np.nan_to_num(np.vstack(X_cells), nan=0.1).astype(np.float32)
-    y_all = np.concatenate(y_cells).astype(np.int64)
-
-    # Split disjoint tiles into train/val
-    uniq_t = sorted(set(tile_names))
-    tr_t = set(uniq_t[: max(1, len(uniq_t) * 2 // 3)])
-    tr_m = np.asarray([tn in tr_t for tn in tile_names], dtype=bool)
-    te_m = ~tr_m
-    if y_all[tr_m].sum() == 0 or y_all[te_m].sum() == 0:
-        tr_m = np.arange(len(y_all)) % 3 != 0
-        te_m = ~tr_m
-
-    mu = X_all[tr_m].mean(axis=0, keepdims=True)
-    sd = np.maximum(X_all[tr_m].std(axis=0, keepdims=True), 1e-4)
-    Z_tr = (X_all[tr_m] - mu) / sd
-    Z_te = (X_all[te_m] - mu) / sd
-
-    head = PlantHead(15, hidden=32)
-    retrain_with_hard_examples(head, Z_tr, y_all[tr_m], epochs=50, lr=2e-3)
-    with torch.no_grad():
-        probs_before = torch.sigmoid(head(torch.from_numpy(Z_te))).numpy()
-        probs_tr = torch.sigmoid(head(torch.from_numpy(Z_tr))).numpy()
-
-    before_metrics = evaluate_plant_detection(y_all[te_m], probs_before)
-
-    # Unsupervised multi-date flicker mining across consecutive frames of first multi-date tiles
-    dets_by_date = {}
-    d_idx = 0
-    for t in raw_tiles[:6]:
-        T_len = t["X"].shape[0]
-        if T_len < 4:
-            continue
-        x16 = t["X"].reshape(T_len, 15, 20, 16, 20, 16).mean(axis=(3, 5)).astype(np.float32) / 10000.0
-        for ti in range(min(T_len, 6)):
-            fv = ((x16[ti].reshape(15, 400).T - mu) / sd).astype(np.float32)
-            with torch.no_grad():
-                sc = torch.sigmoid(head(torch.from_numpy(fv))).numpy()
-            boxes = []
-            for cell_i in np.where(sc >= 0.35)[0]:
-                ry, cx = divmod(int(cell_i), 20)
-                boxes.append(DetectionBox(d_idx, ry * 16.0, cx * 16.0, (ry + 1) * 16.0, (cx + 1) * 16.0, float(sc[cell_i]), fv[cell_i]))
-            dets_by_date[d_idx] = boxes
-            d_idx += 1
-
-    mined = mine_temporal_flickers(dets_by_date, image_sequence=None, conf_thresh=0.45, window=4, iou_thresh=0.20)
-    X_hn = np.array([b.feature_vec for b in mined.hard_negatives if b.feature_vec is not None], dtype=np.float32) if mined.hard_negatives else None
-    X_hp = np.array([b.feature_vec for b in mined.hard_positives if b.feature_vec is not None], dtype=np.float32) if mined.hard_positives else None
-
-    retrain_with_hard_examples(head, Z_tr, y_all[tr_m], X_hard_neg=X_hn, X_hard_pos=X_hp, epochs=35, lr=5e-4)
-    with torch.no_grad():
-        probs_after = torch.sigmoid(head(torch.from_numpy(Z_te))).numpy()
-    after_metrics = evaluate_plant_detection(y_all[te_m], probs_after)
-
+    """
+    F3 (Power Plants) Gate:
+    WRI power-plant masks (`P >= 500 MW`) are strictly evaluation-only under Section 4 rules.
+    Supervised training of `PlantHead` / `PlantPatchCNN` on WRI labels is disabled and F3 is
+    marked blocked pending explicit guide approval.
+    """
+    n_eval_tiles = sum(1 for t in raw_tiles if t["X"].shape[0] >= 4)
+    n_pos_cells = sum(int((t["P"] >= 500.0).sum()) for t in raw_tiles if t["X"].shape[0] >= 4)
     return {
-        "n_hard_negatives_mined": len(mined.hard_negatives),
-        "n_hard_positives_mined": len(mined.hard_positives),
-        "n_pseudo_positives": len(mined.pseudo_positives),
-        "before_ap": before_metrics["ap"],
-        "after_ap": after_metrics["ap"],
-        "before_roc_auc": before_metrics["roc_auc"],
-        "after_roc_auc": after_metrics["roc_auc"],
-        "meets_ap_gate_025": after_metrics["meets_ap_gate_025"],
+        "status": "blocked_pending_guide_approval",
+        "f3_gate": "BLOCKED",
+        "reason": "WRI plant masks (P >= 500 MW) are evaluation-only; supervised training in PlantHead/PlantPatchCNN is prohibited without guide approval.",
+        "wri_eval_tiles": int(n_eval_tiles),
+        "wri_eval_positive_cells": int(n_pos_cells),
+        "retired_unapproved_runs": {
+            "gpu_run_ap_after": 0.015689,
+            "v3_cpu_run_ap_after": 0.011618,
+            "status": "INVALID_TRAINED_ON_UNAPPROVED_WRI_LABELS",
+        },
+        "meets_ap_gate_025": False,
     }
 
 

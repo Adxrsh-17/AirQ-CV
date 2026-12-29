@@ -70,3 +70,9 @@ All apparent numerical discrepancies flagged in `AIRQ_PLAN_v2.md` §0 (#7) & §2
 * **Baselines & Evaluation Protocol ([`phase0/baselines.py`](../phase0/baselines.py), [`phase0/eval_protocol.py`](../phase0/eval_protocol.py)):**
   * `SeasonOnlyBaseline`, `LatDoyBaseline` (non-deliverable diagnostic), `LocationOnlyBaseline` (within-region diagnostic), `WrongDayControl`, and `LightGBMBandsBaseline` across horizons `[0, 5, 15, 30, 60, 120]` days.
   * Paired MSE skill & $\Delta R^2$ vs. `season_only` with **95% tile-block bootstrap CIs** (`beats_season_95ci` gate).
+
+---
+
+## 6. Retired Prior F3 Plant Results (Unapproved WRI Supervision)
+* Earlier Kaggle plant runs reporting `AP = 0.0157` (`runs/kaggle_gpu_output`, `PlantHead` GPU run) and `AP = 0.0116` (`runs/kaggle_output_v3`, `PlantHead` CPU run) trained `PlantHead` directly on WRI power-plant labels (`P >= 500 MW`).
+* **Status:** **INVALID — trained on unapproved WRI labels.** WRI masks are restricted to offline evaluation only; F3 (`PlantHead` / `PlantPatchCNN`) is marked **`BLOCKED` pending guide approval**.

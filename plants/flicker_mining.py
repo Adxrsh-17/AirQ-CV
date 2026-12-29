@@ -219,7 +219,7 @@ def evaluate_plant_detection(
 
 
 class PlantHead(nn.Module):
-    """Lightweight plant detection classifier over spectral features."""
+    """Lightweight plant detection classifier; supervised WRI training (PlantHead/PlantPatchCNN) is blocked without guide approval."""
 
     def __init__(self, in_dim: int, hidden: int = 32):
         super().__init__()
@@ -244,12 +244,17 @@ def retrain_with_hard_examples(
     hard_neg_weight: float = 3.0,
     hard_pos_weight: float = 3.0,
     seed: int = 0,
+    label_source: str = "pseudo_or_synthetic",
+    guide_approved_wri: bool = False,
 ) -> nn.Module:
     """
     Fine-tune plant head using Jin et al. §4.1 & §4.4 protocol:
       - Standard weighted BCE loss (NO Focal Loss, which amplifies mined-label noise per §4.4)
       - Balanced hard-negative + hard-positive mixture at lower fine-tuning learning rate.
+      - WRI power-plant labels (`label_source="wri"`) are evaluation-only unless `guide_approved_wri=True`.
     """
+    if str(label_source).lower() == "wri" and not guide_approved_wri:
+        raise ValueError("Supervised training on WRI power-plant labels is blocked pending guide approval (F3).")
     torch.manual_seed(seed)
     xs = [np.asarray(X_base, dtype=np.float32)]
     ys = [np.asarray(y_base, dtype=np.float32)]

@@ -93,3 +93,18 @@ def test_temporal_flicker_mining_and_confounder_breakdown():
     assert metrics["ap"] > 0.90
     assert metrics["meets_ap_gate_025"] is True
     assert set(metrics["hard_negative_breakdown"].keys()) == {"bright_roof", "cement", "steel", "refinery"}
+
+
+def test_wri_supervised_plant_training_blocked_without_approval():
+    import pytest
+    from scripts.kaggle_train_eval import run_plants_on_real_tiles
+
+    model = PlantHead(4, hidden=8)
+    X_dummy = np.ones((8, 4), dtype=np.float32)
+    y_dummy = np.array([1, 1, 0, 0, 1, 0, 0, 0], dtype=np.float32)
+    with pytest.raises(ValueError, match="blocked pending guide approval"):
+        retrain_with_hard_examples(model, X_dummy, y_dummy, label_source="wri")
+
+    res = run_plants_on_real_tiles([{"tile": "T1", "X": np.ones((4, 15, 320, 320), np.uint16), "P": np.ones((20, 20), np.float32) * 600.0}])
+    assert res["status"] == "blocked_pending_guide_approval"
+    assert res["f3_gate"] == "BLOCKED"
