@@ -11,7 +11,7 @@ ap.add_argument("--mode", choices=["smoke", "pilot_dev", "locked_ind", "full"])
 ap.add_argument("--owner", default=os.environ.get("KAGGLE_USERNAME", "adarshpradeep17"))
 ap.add_argument("--limit", type=int, default=100)
 ap.add_argument("--nmax", type=int, default=60)
-ap.add_argument("--shards", type=int, default=4)
+ap.add_argument("--shards", type=int, default=6)
 ap.add_argument("--exclude-countries", nargs="*", default=["IND"])
 ap.add_argument("--with-modis", action="store_true")
 ap.add_argument("--no-push", action="store_true")
@@ -27,7 +27,7 @@ base_out = args.out_dir or os.path.join(base_dir, "kaggle_world")
 if mode == "smoke":
     shard_ids = [0]
 elif mode == "locked_ind":
-    ind_shards = 2 if args.shards == 4 else max(1, args.shards)
+    ind_shards = 4 if args.shards == 6 else max(1, args.shards)
     shard_ids = list(range(ind_shards))
 elif mode == "pilot_dev":
     shard_ids = list(range(max(1, args.shards)))

@@ -142,30 +142,54 @@ def match_l1c_product(cand_map, it):
         return (base_score, -time_diff)
     return max(pool, key=_score)
 
+def _exact_masked_pool_320(f, offset, out_hw=PX_):
+    """Exact masked full-resolution block average onto `out_hw x out_hw` without nodata bleed."""
+    raw = f.read(1)
+    H, W = raw.shape
+    ry = (np.arange(H) * out_hw) // H
+    rx = (np.arange(W) * out_hw) // W
+    _, r_starts = np.unique(ry, return_index=True)
+    _, c_starts = np.unique(rx, return_index=True)
+    num_out = np.zeros((out_hw, out_hw), dtype=np.float64)
+    cnt_out = np.zeros((out_hw, out_hw), dtype=np.float64)
+    for r0 in range(0, out_hw, 40):
+        r1 = min(out_hw, r0 + 40)
+        y0 = int(r_starts[r0])
+        y1 = int(r_starts[r1]) if r1 < out_hw else H
+        local_rs = r_starts[r0:r1] - y0
+        blk = raw[y0:y1].astype(np.float32)
+        valid = blk > 0.0
+        val = np.where(valid, np.clip(blk - offset, 1.0, 30000.0), 0.0).astype(np.float64)
+        rn = np.add.reduceat(val, local_rs, axis=0)
+        rc = np.add.reduceat(valid.astype(np.float64), local_rs, axis=0)
+        num_out[r0:r1] = np.add.reduceat(rn, c_starts, axis=1)
+        cnt_out[r0:r1] = np.add.reduceat(rc, c_starts, axis=1)
+    return np.where(cnt_out > 0, num_out / np.maximum(cnt_out, 1.0), 0.0).astype(np.float32)
+
 def world_scene(it, l1, use_18_bands=True):
-    import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile; from rasterio.vrt import WarpedVRT
+    import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile
     l1_pairs = L1_BANDS_ALL if use_18_bands else (("T1", "B01"), ("T9", "B09"), ("T10", "B10"))
     wb_cols = WB18 if use_18_bands else WB
     X = np.zeros((len(wb_cols), PX_, PX_), np.uint16)
     with rasterio.open("/vsicurl/" + it["href"]["SCL"]) as f: scl = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.nearest); tr, crs = f.transform, f.crs
+    l2_off = 1000 if it["base"] >= 4 and not it["offset"] else 0
     for i, b in enumerate(L2):
         with rasterio.open("/vsicurl/" + it["href"][b]) as f:
             if f.nodata is None:
-                with WarpedVRT(f, src_nodata=0, nodata=0, width=PX_, height=PX_, resampling=Resampling.average) as vrt:
-                    x = vrt.read(1).astype(np.float32)
+                X[i] = np.rint(_exact_masked_pool_320(f, l2_off, PX_)).astype(np.uint16)
             else:
                 x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
-        X[i] = np.where(x > 0, np.clip(x - (1000 if it["base"] >= 4 and not it["offset"] else 0), 1, 30000), 0)
+                X[i] = np.where(x > 0, np.clip(x - l2_off, 1, 30000), 0)
     j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix={urllib.parse.quote(l1[0] + 'GRANULE/')}&maxResults=400&fields=items(name)")); nm = {n["name"][-7:-4]: n["name"] for n in j["items"] if n["name"].endswith(".jp2") and "IMG_DATA" in n["name"]}
+    l1_off = 1000 if int(l1[1]) >= 400 else 0
     for off, (_, k) in enumerate(l1_pairs):
         i = len(L2) + off
         with MemoryFile(get(GCS + BK + "/" + urllib.parse.quote(nm[k]))) as mf, mf.open() as f:
             if f.nodata is None:
-                with WarpedVRT(f, src_nodata=0, nodata=0, width=PX_, height=PX_, resampling=Resampling.average) as vrt:
-                    x = vrt.read(1).astype(np.float32)
+                X[i] = np.rint(_exact_masked_pool_320(f, l1_off, PX_)).astype(np.uint16)
             else:
                 x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
-        X[i] = np.where(x > 0, np.clip(x - (1000 if int(l1[1]) >= 400 else 0), 1, 30000), 0)
+                X[i] = np.where(x > 0, np.clip(x - l1_off, 1, 30000), 0)
     return X, scl.astype(np.uint8), tr, crs
 
 def world_tile(job):

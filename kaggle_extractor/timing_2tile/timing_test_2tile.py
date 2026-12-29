@@ -276,11 +276,11 @@ def _probe_tile(job):
     probe_calls.append(int(job[0]))
     return int(job[0]), "time limit"
 
-ind0_places = get_shard_place_indices(pl_world, mode="locked_ind", shard=0, shards=2)
+ind0_places = get_shard_place_indices(pl_world, mode="locked_ind", shard=0, shards=4)
 resume_manifest = run_shard_extraction(
     mode="locked_ind",
     shard=0,
-    shards=2,
+    shards=4,
     pl=pl_world,
     th=th_world,
     world_tile_fn=_probe_tile,

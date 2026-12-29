@@ -136,7 +136,7 @@ def test_make_world_18band_60d_pilot_and_locked_ind_compile(tmp_path):
                 "--nmax",
                 "60",
                 "--shards",
-                "4",
+                "6",
                 "--no-push",
                 "--out-dir",
                 str(tmp_path),
@@ -146,9 +146,41 @@ def test_make_world_18band_60d_pilot_and_locked_ind_compile(tmp_path):
         )
         assert res.returncode == 0, res.stderr
     assert os.path.isfile(str(tmp_path / "pilot_dev_0" / "world.py"))
-    assert os.path.isfile(str(tmp_path / "pilot_dev_3" / "world.py"))
+    assert os.path.isfile(str(tmp_path / "pilot_dev_5" / "world.py"))
     assert os.path.isfile(str(tmp_path / "locked_ind_0" / "world.py"))
-    assert os.path.isfile(str(tmp_path / "locked_ind_1" / "world.py"))
+    assert os.path.isfile(str(tmp_path / "locked_ind_3" / "world.py"))
+
+
+def test_exact_masked_pool_320_matches_full_res_and_zero_bleed():
+    """_exact_masked_pool_320 must match exact masked full-res average with zero nodata bleed."""
+    import pathlib
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_origin
+
+    s2_src = pathlib.Path("LandUse/scripts/s2_bands13_extract.py").read_text(encoding="utf-8").split('if __name__ == "__main__"')[0]
+    w_src = pathlib.Path("LandUse/scripts/world_extract.py").read_text(encoding="utf-8").split('if __name__ == "__main__"')[0]
+    ns: dict = {}
+    exec(compile(s2_src + "\n" + w_src, "world_test_pool", "exec"), ns)
+
+    rng = np.random.default_rng(7)
+    H = W = 640
+    arr = rng.integers(1000, 4000, size=(H, W), dtype=np.uint16)
+    arr[:120, :] = 0  # sharp swath border of nodata zeros
+
+    with MemoryFile() as mf:
+        with mf.open(driver="GTiff", height=H, width=W, count=1, dtype="uint16", crs="EPSG:32638", transform=from_origin(500000, 3000000, 20, 20)) as dst:
+            dst.write(arr, 1)
+        with mf.open() as f:
+            pooled = ns["_exact_masked_pool_320"](f, 1000, out_hw=320)
+
+    blk = arr.astype(np.float64).reshape(320, 2, 320, 2)
+    v = blk > 0
+    val = np.where(v, np.clip(blk - 1000.0, 1.0, 30000.0), 0.0)
+    cnt = v.sum(axis=(1, 3))
+    gt = np.where(cnt > 0, val.sum(axis=(1, 3)) / np.maximum(cnt, 1), 0.0).astype(np.float32)
+
+    assert np.allclose(pooled, gt, atol=1e-5, rtol=0)
+    assert int((pooled[:60, :] > 0).sum()) == 0  # strictly zero nodata bleed into full zero rows
 
 
 def test_fixed_plume_pilot_list_excludes_val_and_test_countries():
@@ -227,18 +259,20 @@ def test_joint_pixel_masking_drops_partial_l1c_zero_subcells(tmp_path):
     assert "39RVK__X" in plume and "UNLISTED__X" not in plume
 
 
-def test_six_shard_extractor_resume_and_failure_logging(tmp_path):
-    """Verify per-tile checkpointing, failure CSV logging, zero-repeat resume, and <9h serial plan."""
-    from scripts.shard_extractor import estimate_6_shard_plan, get_shard_place_indices, run_shard_extraction
+def test_ten_shard_extractor_resume_and_failure_logging(tmp_path):
+    """Verify 10-shard split (6 pilot + 4 locked IND), per-tile checkpointing, failure CSV, and resume."""
+    from scripts.shard_extractor import estimate_shard_plan, get_shard_place_indices, run_shard_extraction
 
-    # Synthetic `places` list matching indices >=16 non-IND plus IND places
+    # Synthetic `places` list matching 58 IND places + 100+ non-IND places
     pl = [("TN", "IND", 11.5, 79.4) if i < 16 else (("other", "IND", 20.0, 78.0) if i < 58 else ("plant", "USA", 33.0, -84.0)) for i in range(200)]
-    p0 = get_shard_place_indices(pl, mode="pilot", shard=0, shards=4, max_pilot_tiles=100)
-    i0 = get_shard_place_indices(pl, mode="locked_ind", shard=0, shards=2)
-    i1 = get_shard_place_indices(pl, mode="locked_ind", shard=1, shards=2)
-    assert len(p0) == 25
-    assert len(i0) + len(i1) == 58 and abs(len(i0) - len(i1)) <= 1
-    assert estimate_6_shard_plan(pl)["totals"]["total_places"] == 158
+    p_all = [get_shard_place_indices(pl, mode="pilot", shard=s, shards=6, max_pilot_tiles=100) for s in range(6)]
+    i_all = [get_shard_place_indices(pl, mode="locked_ind", shard=s, shards=4) for s in range(4)]
+    assert sum(len(x) for x in p_all) == 100 and all(16 <= len(x) <= 17 for x in p_all)
+    assert sum(len(x) for x in i_all) == 58 and all(14 <= len(x) <= 15 for x in i_all)
+    plan = estimate_shard_plan(pl)
+    assert plan["n_shards_total"] == 10 and plan["totals"]["total_places"] == 158
+    assert all(r["fits_under_9h_serial"] for r in plan["shards"])
+    p0 = p_all[0]
 
     calls: list[int] = []
     fail_once = {p0[1]}
@@ -259,7 +293,7 @@ def test_six_shard_extractor_resume_and_failure_logging(tmp_path):
     m1 = run_shard_extraction(
         mode="pilot",
         shard=0,
-        shards=4,
+        shards=6,
         pl=pl,
         th=None,
         world_tile_fn=fake_world_tile,
@@ -276,7 +310,7 @@ def test_six_shard_extractor_resume_and_failure_logging(tmp_path):
     m2 = run_shard_extraction(
         mode="pilot",
         shard=0,
-        shards=4,
+        shards=6,
         pl=pl,
         th=None,
         world_tile_fn=fake_world_tile,

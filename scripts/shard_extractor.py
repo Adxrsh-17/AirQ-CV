@@ -35,8 +35,8 @@ from scripts.extract_subcell_cache import (
     build_cache_bundle,
 )
 
-PILOT_SHARDS = 4
-LOCKED_IND_SHARDS = 2
+PILOT_SHARDS = 6
+LOCKED_IND_SHARDS = 4
 MAX_PILOT_TILES = 100
 DEFAULT_MAX_HOURS = 8.25
 PERMANENT_SKIP_PREFIXES = ("only ", "duplicate tile")
@@ -348,27 +348,32 @@ def run_shard_extraction(
     return manifest
 
 
-def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
-    """Compute exact 6-shard tile counts, <9h serial wall-clock bounds, and storage budget."""
+def estimate_shard_plan(
+    pl: Sequence[tuple] | None = None,
+    pilot_shards: int = PILOT_SHARDS,
+    locked_ind_shards: int = LOCKED_IND_SHARDS,
+) -> dict[str, Any]:
+    """Compute exact 10-shard (6 pilot + 4 locked IND) tile counts, <9h serial bounds, and storage."""
     if pl is None:
-        # Fallback analytical counts verified against places(seed=0)
-        pilot_counts = [25, 25, 25, 25]
-        ind_counts = [29, 29]
+        pilot_counts = [len(range(s, MAX_PILOT_TILES, pilot_shards)) for s in range(pilot_shards)]
+        ind_counts = [len(range(s, 58, locked_ind_shards)) for s in range(locked_ind_shards)]
     else:
-        pilot_counts = [len(get_shard_place_indices(pl, "pilot", s, PILOT_SHARDS)) for s in range(PILOT_SHARDS)]
-        ind_counts = [len(get_shard_place_indices(pl, "locked_ind", s, LOCKED_IND_SHARDS)) for s in range(LOCKED_IND_SHARDS)]
+        pilot_counts = [len(get_shard_place_indices(pl, "pilot", s, pilot_shards)) for s in range(pilot_shards)]
+        ind_counts = [len(get_shard_place_indices(pl, "locked_ind", s, locked_ind_shards)) for s in range(locked_ind_shards)]
 
-    # Empirical single-tile timings from 2-tile Kaggle CPU timing test (60d, 18b):
-    # IND 44PLT = 13.94 min (836.65s), SAU 38RQN = 18.85 min (1131.17s), 2-tile mean = 16.40 min (983.9s).
-    min_per_tile_ind = 13.94
-    min_per_tile_avg = 16.40
-    min_per_tile_max = 18.85
+    # Empirical timings from 2-tile Kaggle CPU test (16.40m mean, 18.85m max) + ~4-6m/tile buffer for exact full-res L1C decode
+    min_per_tile_fast = 16.40
+    min_per_tile_est = 22.00
+    min_per_tile_worst = 26.00
     raw_mb_per_tile = 149.6
     subcell_mb_per_tile = 5.41 / 2.0
     plume_mb_per_tile = 295.51 / 2.0
 
-    pilot_plume_counts = [3, 3, 2, 8]  # exact placement of train-country FIXED_PLUME_PILOT_TILES across shards 0..3
-    ind_plume_counts = [3, 1]  # 44PLT(0), 43PHK(2), 44RLU(296) in shard 0; 44PKC(307) in shard 1
+    # Exact slot assignment modulo 6 for train-only pilot plume places ([7, 43, 99, 26, 5, 87, 3, 36] + [83, 8, 10, 11, 13, 21, 27, 28])
+    pilot_slots = [7, 43, 99, 26, 5, 87, 3, 36, 83, 8, 10, 11, 13, 21, 27, 28]
+    pilot_plume_counts = [sum(1 for sl in pilot_slots if sl % pilot_shards == s) for s in range(pilot_shards)]
+    # Exact positions [0, 2, ...] of 44PLT, 43PHK, 44RLU, 44PKC within sorted IND indices
+    ind_plume_counts = [sum(1 for p_i in range(4) if p_i % locked_ind_shards == s) for s in range(locked_ind_shards)]
 
     rows = []
     for s, cnt in enumerate(pilot_counts):
@@ -379,9 +384,9 @@ def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
                 "mode": "pilot",
                 "shard_idx": s,
                 "places": cnt,
-                "serial_avg_hours": round(cnt * min_per_tile_avg / 60.0, 2),
-                "serial_worst_hours": round(cnt * min_per_tile_max / 60.0, 2),
-                "fits_under_9h_serial": (cnt * min_per_tile_max / 60.0) < 9.0,
+                "serial_est_hours": round(cnt * min_per_tile_est / 60.0, 2),
+                "serial_worst_hours": round(cnt * min_per_tile_worst / 60.0, 2),
+                "fits_under_9h_serial": (cnt * min_per_tile_worst / 60.0) < 9.0,
                 "raw_w_gb": round(cnt * raw_mb_per_tile / 1024.0, 2),
                 "subcell_mb": round(cnt * subcell_mb_per_tile, 1),
                 "fixed_plume_tiles": p_cnt,
@@ -396,10 +401,9 @@ def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
                 "mode": "locked_ind",
                 "shard_idx": s,
                 "places": cnt,
-                "serial_measured_ind_hours": round(cnt * min_per_tile_ind / 60.0, 2),
-                "serial_avg_hours": round(cnt * min_per_tile_avg / 60.0, 2),
-                "serial_worst_hours": round(cnt * min_per_tile_max / 60.0, 2),
-                "fits_under_9h_serial_at_avg": (cnt * min_per_tile_avg / 60.0) < 9.0,
+                "serial_est_hours": round(cnt * min_per_tile_est / 60.0, 2),
+                "serial_worst_hours": round(cnt * min_per_tile_worst / 60.0, 2),
+                "fits_under_9h_serial": (cnt * min_per_tile_worst / 60.0) < 9.0,
                 "raw_w_gb": round(cnt * raw_mb_per_tile / 1024.0, 2),
                 "subcell_mb": round(cnt * subcell_mb_per_tile, 1),
                 "fixed_plume_tiles": p_cnt,
@@ -407,6 +411,9 @@ def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
             }
         )
     return {
+        "n_shards_total": pilot_shards + locked_ind_shards,
+        "pilot_shards": pilot_shards,
+        "locked_ind_shards": locked_ind_shards,
         "shards": rows,
         "totals": {
             "total_places": sum(r["places"] for r in rows),
@@ -418,3 +425,8 @@ def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
             "total_plume_343m_gb": round(sum(r["plume_343m_gb"] for r in rows), 2),
         },
     }
+
+
+def estimate_6_shard_plan(pl: Sequence[tuple] | None = None) -> dict[str, Any]:
+    """Backwards-compatible alias returning the current 10-shard (6+4) plan."""
+    return estimate_shard_plan(pl)

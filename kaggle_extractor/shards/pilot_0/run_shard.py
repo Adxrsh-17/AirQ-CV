@@ -5,7 +5,7 @@ import runpy
 import subprocess
 
 os.environ.setdefault("AIRQ_SHARD", "0")
-os.environ.setdefault("AIRQ_SHARDS", "4")
+os.environ.setdefault("AIRQ_SHARDS", "6")
 os.environ.setdefault("AIRQ_WORKERS", "1")
 os.environ.setdefault("AIRQ_BRANCH", "fix/scientific-contracts-and-extraction-plan")
 
