@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 """
-AirQ-CV Unified Phase 0-6 GPU Training & Verification Runner (Kaggle T4 / Cloud).
+AirQ-CV Unified Phase 0-6 GPU Training & Verification Runner (Kaggle T4 x2 / Cloud).
 
-Runs on real Sentinel-2 (L2A + L1C) + signed Sentinel-5P supervision:
-  1. Audits mounted `/kaggle/input` caches & extracts curated multi-country `w_*.npz` tiles
-     (via LandUse `s2_bands13_extract.py` + `world_extract.py` public AWS/GCP COGs).
-  2. Executes Phase 0 splits (`IND` / TN strictly locked, 250 km border buffer, forward time split).
-  3. Runs Branch 2 (Steinmann et al. 2024): ERM vs Group DRO + Conflict Reweighting + Perturbation suite.
-  4. Runs Branch 3 (Funk et al. 2001): Clustered CMFsat (`k=12`, wind-free same-tile reference contrast).
-  5. Runs Branch 4 (Jin et al. 2018): Temporal-flicker Hard Negative/Positive mining + weighted BCE retrain.
-  6. Runs Branch 5 (Kshirsagar et al. 2026): Geographic bias audit + Deep CORAL + Negative-transfer guard.
-  7. Runs Branch 6 (Romano et al. 2019): Multi-horizon Split CQR (`80%` & `95%` coverage + widths).
-  8. Saves `/kaggle/working/airq_kaggle_results.json` and `/kaggle/working/KAGGLE_RUN_SUMMARY.md`.
+Cleanly separates:
+  - Pure speed optimizations (default ON): decoupled pre-extracted caches (`subcells_5500m.npz` +
+    `plume_tiles_343m.npz`, ZERO live COG downloads on GPU), `torch.amp.autocast("cuda", fp16)`
+    + `GradScaler`, pinned RAM->VRAM transfers, `cudnn.benchmark`, and T4 x2 multi-GPU workers
+    (`cuda:0`/`cuda:1`, `OMP_NUM_THREADS=1`).
+  - Baseline scientific settings (preserved identically by default): `batch_size=64`, fixed LR
+    (`use_cosine_lr=False`), `early_stopping=False`, LightGBM `(120, 10)`, full-I1 CQR split,
+    strict locked India/TN + validation split enforcement (no fallbacks), controlled CORAL
+    (`0.0 vs 0.5` with variance/count guard), and F3 WRI supervised training blocked (`F3=BLOCKED`).
+  - Opt-in isolated method ablations (`--ablate-methods`): evaluates each PR #11 method change
+    one-at-a-time (`early_stopping`, `lr_schedule`, `batch_size`, `lgbm_trees`, `cqr_i1_val_split`,
+    and `plant_patch_cnn` [blocked]) with explicit per-change `before`/`after` metrics.
 """
 from __future__ import annotations
 
+import argparse
 import glob
 import json
+import multiprocessing as mp
 import os
-import subprocess
 import sys
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 import torch
@@ -49,18 +52,11 @@ from phase0.baselines import (
     HORIZONS_DAYS,
     LightGBMBandsBaseline,
     SeasonOnlyBaseline,
-    season_basis,
 )
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
 from phase0.splits import build_split_assignments, validate_strict_locked_splits
-from plants import (
-    DetectionBox,
-    evaluate_plant_detection,
-    mine_temporal_flickers,
-    retrain_with_hard_examples,
-)
-from plants.flicker_mining import PlantHead
 from plumes import NO2_BLUE_SIGNATURE, evaluate_plume_controls, no_wind_reference_contrast
+from scripts.extract_subcell_cache import build_cache_bundle
 from shortcuts import (
     GroupDROConfig,
     GroupDROTrainer,
@@ -74,165 +70,339 @@ from shortcuts import (
 from shortcuts.benchmark import FEATURE_NAMES_S2_AUX
 
 
-CURATED_PLACES = [
-    # Interleaved non-India dev/val countries first alongside locked IND/TN so mixed-country
-    # coverage is guaranteed even under partial time budgets.
-    ("plant_Riyadh", "SAU", 24.950, 47.065),
-    ("plant_Matimba", "ZAF", -23.668, 27.613),
-    ("plant_Janschwalde", "DEU", 51.835, 14.460),
-    ("TN_Neyveli", "IND", 11.570, 79.450),
-    ("plant_Scherer", "USA", 33.060, -83.805),
-    ("plant_Tuoketuo", "CHN", 40.214, 111.358),
-    ("urban_BRA", "BRA", -23.550, -46.630),
-    ("TN_Mettur", "IND", 11.770, 77.814),
-    ("clean_SAU", "SAU", 24.200, 45.800),
-    ("clean_ZAF", "ZAF", -25.100, 26.200),
-    ("clean_DEU", "DEU", 48.900, 10.900),
-    ("TN_Chennai", "IND", 13.100, 80.250),
-    ("clean_USA", "USA", 39.200, -89.500),
-    ("clean_CHN", "CHN", 30.800, 114.900),
-    ("clean_BRA", "BRA", -15.800, -47.900),
-    ("IND_Vindhyachal", "IND", 24.098, 82.672),
-]
+CORAL_MIN_ROWS = 20
+CORAL_MIN_VAR = 1e-2
+CORAL_MAX_DROP = 0.03
 
 
-def inspect_kaggle_inputs() -> dict:
-    info = {"input_dirs": [], "tile_npz_v12": 0, "has_dualclock_cache": False, "has_tn_tifs": False}
-    if not os.path.isdir("/kaggle/input"):
-        return info
-    info["input_dirs"] = sorted(os.listdir("/kaggle/input"))
-    v12_hits = glob.glob("/kaggle/input/**/*.npz", recursive=True)
-    info["tile_npz_v12"] = len(v12_hits)
-    info["has_dualclock_cache"] = bool(glob.glob("/kaggle/input/**/s2_month.npy", recursive=True))
-    info["has_tn_tifs"] = bool(glob.glob("/kaggle/input/**/s2_2*.tif", recursive=True))
+def inspect_kaggle_inputs(extra_dirs: tuple[str, ...] = ()) -> dict:
+    search_roots = [d for d in ("/kaggle/input", *extra_dirs) if d and os.path.isdir(d)]
+    info = {
+        "search_roots": search_roots,
+        "input_dirs": [],
+        "subcell_caches": [],
+        "plume_caches": [],
+        "raw_tile_npz": 0,
+    }
+    for root in search_roots:
+        info["input_dirs"].extend(sorted(os.listdir(root)))
+        info["subcell_caches"].extend(sorted(glob.glob(os.path.join(root, "**", "subcells_5500m.npz"), recursive=True)))
+        info["plume_caches"].extend(sorted(glob.glob(os.path.join(root, "**", "plume_tiles_343m.npz"), recursive=True)))
+        info["raw_tile_npz"] += len(glob.glob(os.path.join(root, "**", "w_*.npz"), recursive=True))
     return info
 
 
-def extract_curated_world_tiles(out_dir: str, nmax_scenes: int = 8, max_minutes: float = 16.0) -> list[dict]:
-    """Use LandUse S2 (L2A+L1C) + signed S5P extractor to gather real multi-country w_*.npz tiles."""
-    os.makedirs(out_dir, exist_ok=True)
-    existing = sorted(glob.glob(os.path.join(out_dir, "w_*.npz")))
-    if len(existing) >= 8:
-        print(f"[world] Reusing {len(existing)} cached tiles in {out_dir}", flush=True)
-        return [{"tile": os.path.basename(f)[2:-4], "cached": True} for f in existing]
+def load_decoupled_cache(out_dir: str, extra_dirs: tuple[str, ...] = ()) -> dict | None:
+    """Load pre-extracted sub-cell `.npz` caches without any live remote COG downloads."""
+    info = inspect_kaggle_inputs(extra_dirs=extra_dirs)
+    sub_npz = info["subcell_caches"][0] if info["subcell_caches"] else None
+    plume_npz = info["plume_caches"][0] if info["plume_caches"] else None
 
-    s2_src = os.path.join(REPO_ROOT, "LandUse", "scripts", "s2_bands13_extract.py")
-    world_src = os.path.join(REPO_ROOT, "LandUse", "scripts", "world_extract.py")
-    code = open(s2_src, encoding="utf-8").read().split('if __name__ == "__main__"')[0] + "\n" + open(
-        world_src, encoding="utf-8"
-    ).read().split('if __name__ == "__main__"')[0]
+    if sub_npz is None:
+        raw_files: list[str] = []
+        for root in info["search_roots"]:
+            raw_files.extend(glob.glob(os.path.join(root, "**", "w_*.npz"), recursive=True))
+        if len(raw_files) >= 4:
+            local_raw = os.path.join(out_dir, "_linked_raw")
+            local_cache = os.path.join(out_dir, "pilot_cache")
+            os.makedirs(local_raw, exist_ok=True)
+            for rf in raw_files:
+                dst = os.path.join(local_raw, os.path.basename(rf))
+                if not os.path.exists(dst):
+                    os.symlink(rf, dst)
+            build_cache_bundle(local_raw, local_cache, exclude_countries=(), min_valid_frac=0.30)
+            sub_npz = os.path.join(local_cache, "subcells_5500m.npz")
+            plume_npz = os.path.join(local_cache, "plume_tiles_343m.npz")
 
-    ns: dict = {}
-    exec(compile(code, "world_extract_combined.py", "exec"), ns)
-    _, th = ns["places"](seed=0)
-    stop = time.time() + max_minutes * 60.0
-
-    results = []
-    # Extract 3 tiles in parallel (matching LandUse/scripts/world_extract.py)
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        futs = [
-            ex.submit(ns["world_tile"], (idx, kind, ctry, lat0, lon0, nmax_scenes, out_dir, th, stop, ()))
-            for idx, (kind, ctry, lat0, lon0) in enumerate(CURATED_PLACES)
-        ]
-        for fut in as_completed(futs):
-            n, res = fut.result()
-            kind, ctry = CURATED_PLACES[n][0], CURATED_PLACES[n][1]
-            print(f"[world] place={n + 1}/{len(CURATED_PLACES)} {kind} ({ctry}) -> {res}", flush=True)
-            if isinstance(res, dict):
-                results.append(res)
-    return results
-
-
-def load_real_world_stack(tile_dir: str) -> dict | None:
-    """Load `w_*.npz` files preserving signed S5P across all 3 gases & 6 leads [0,5,15,30,60,120]."""
-    files = sorted(glob.glob(os.path.join(tile_dir, "w_*.npz")))
-    if len(files) < 4:
+    if sub_npz is None or not os.path.isfile(sub_npz):
         return None
 
-    feats_list, Y_list, countries, tile_ids, lats, lons, days = [], [], [], [], [], [], []
-    raw_tiles = []
-    for fpath in files:
-        z = np.load(fpath, allow_pickle=False)
-        if z["X"].shape[0] < 3:
-            continue
-        X_tile = z["X"].astype(np.float32) / 10000.0  # (T, 15, H, W)
-        # Apply valid cloud mask (SCL 4,5,6,7) where available
-        if "scl" in z:
-            scl_ok = np.isin(z["scl"], (4, 5, 6, 7))[:, None, :, :]
-            X_tile = np.where(scl_ok & (X_tile > 0), X_tile, np.nan)
-        else:
-            X_tile = np.where(X_tile > 0, X_tile, np.nan)
-
-        spec_mean = np.nanmean(X_tile, axis=(-2, -1))  # (T, 15)
-        if not np.isfinite(spec_mean).all():
-            col_med = np.nanmedian(spec_mean, axis=0, keepdims=True)
-            spec_mean = np.where(np.isfinite(spec_mean), spec_mean, np.nan_to_num(col_med, nan=0.1))
-
-        # Signed S5P tile means: Y is (T, 6, 3, 20, 20) -> scale to umol/m2, umol/m2, mmol/m2
-        Y_raw = z["Y"].astype(np.float64) * np.array([1e6, 1e6, 1e3])[None, None, :, None, None]
-        Y_tile = np.nanmean(Y_raw, axis=(-2, -1)).astype(np.float32)  # (T, 6, 3)
-
-        sb = season_basis(z["day"], k_harmonics=1)
-        sun = np.nan_to_num(z["sun"].astype(np.float32), nan=50.0) / 45.0 - 1.0
-        feat = np.column_stack([spec_mean, sb, sun[:, None]])
-
-        n_t = len(Y_tile)
-        t_name = os.path.basename(fpath)[2:-4]
-        feats_list.append(feat)
-        Y_list.append(Y_tile)
-        countries.extend([str(z["country"])] * n_t)
-        tile_ids.extend([t_name] * n_t)
-        lats.extend([float(z["lat"])] * n_t)
-        lons.extend([float(z["lon"])] * n_t)
-        days.extend(list(z["day"]))
-        raw_tiles.append(
-            {
-                "tile": t_name,
-                "country": str(z["country"]),
-                "X": z["X"],
-                "scl": z["scl"] if "scl" in z else None,
-                "P": z["P"] if "P" in z else np.zeros((20, 20), np.float32),
-                "Y": Y_raw,
-                "day": z["day"],
-            }
-        )
-
-    if not feats_list:
-        return None
-
+    z = np.load(sub_npz, allow_pickle=False)
     return {
-        "X": np.vstack(feats_list).astype(np.float32),
-        "Y": np.concatenate(Y_list, axis=0).astype(np.float32),  # (N, 6, 3)
-        "feature_names": list(FEATURE_NAMES_S2_AUX),
-        "countries": np.asarray(countries, dtype=str),
-        "tile_ids": np.asarray(tile_ids, dtype=str),
-        "lat": np.asarray(lats, dtype=np.float64),
-        "lon": np.asarray(lons, dtype=np.float64),
-        "days": np.asarray(days, dtype=np.int64),
-        "raw_tiles": raw_tiles,
+        "X": z["X"].astype(np.float32),
+        "Y": z["Y"].astype(np.float32),
+        "feature_names": [str(f) for f in z["feature_names"]] if "feature_names" in z else list(FEATURE_NAMES_S2_AUX),
+        "countries": np.asarray([str(c) for c in z["countries"]], dtype=str),
+        "tile_ids": np.asarray([str(t) for t in z["tile_ids"]], dtype=str),
+        "lat": z["lat"].astype(np.float64),
+        "lon": z["lon"].astype(np.float64),
+        "days": z["days"].astype(np.int64),
+        "scene_rank": z["scene_rank"].astype(np.int16) if "scene_rank" in z else None,
+        "plume_npz": plume_npz if (plume_npz and os.path.isfile(plume_npz)) else None,
+        "inputs_info": info,
     }
 
 
-def run_plumes_on_real_tiles(raw_tiles: list[dict]) -> dict:
-    """Apply Funk et al. (2001) Clustered CMFsat (k=12) cleanly on real plant vs non-plant tiles."""
-    plant_tiles = [t for t in raw_tiles if float(np.sum(t["P"])) >= 500.0 and t["X"].shape[0] >= 4]
-    clean_tiles = [t for t in raw_tiles if float(np.sum(t["P"])) < 10.0 and t["X"].shape[0] >= 4]
+def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
+    """Train & evaluate one gas pinned to `cuda:device_id` using pure speedups & baseline method settings."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+
+    g_name = payload["g_name"]
+    dev_id = payload["device_id"]
+    X = payload["X"]
+    y_now = payload["Y_gas"]
+    days = payload["days"]
+    fnames = payload["fnames"]
+    albedo = payload["albedo"]
+    countries = payload["countries"]
+    tile_ids = payload["tile_ids"]
+    lat = payload["lat"]
+    tr = payload["tr"]
+    va = payload["va"]
+    te = payload["te"]
+
+    ok_tr = tr & np.isfinite(y_now)
+    ok_va = va & np.isfinite(y_now)
+    ok_te = te & np.isfinite(y_now)
+    if ok_tr.sum() < 12 or ok_te.sum() < 6:
+        return g_name, {"status": "insufficient_samples", "n_tr": int(ok_tr.sum()), "n_te": int(ok_te.sum())}
+
+    season_m = SeasonOnlyBaseline().fit(days[ok_tr], y_now[ok_tr])
+    lgbm_m = LightGBMBandsBaseline(n_estimators=120, min_child_samples=10, random_state=0).fit(X[ok_tr], y_now[ok_tr], fnames)
+    probe = SimplicityBiasProbe(alpha=5.0).fit(X[ok_tr], y_now[ok_tr], fnames)
+    res_tr = probe.residuals(X[ok_tr], y_now[ok_tr])
+    grp_ids, _ = assign_environment_groups(
+        countries[ok_tr],
+        albedo[ok_tr],
+        lat=lat[ok_tr],
+        albedo_bins=2,
+        min_group_size=6,
+        conflict_mask=(res_tr > float(np.quantile(res_tr, 0.80))),
+    )
+    sw = compute_shortcut_sample_weights(grp_ids, res_tr, group_power=0.75, conflict_boost=1.5)
+
+    # Pure speedups only (use_amp=True, device_id=dev_id); baseline optimization kept intact
+    erm_m = GroupDROTrainer(
+        GroupDROConfig(
+            mode="erm",
+            epochs=100,
+            batch_size=64,
+            dropout=0.0,
+            weight_decay=1e-3,
+            brightness_jitter_std=0.0,
+            use_amp=True,
+            use_cosine_lr=False,
+            early_stopping=False,
+            device_id=dev_id,
+            seed=0,
+        )
+    ).fit(X[ok_tr], y_now[ok_tr], fnames, grp_ids)
+
+    dro_m = GroupDROTrainer(
+        GroupDROConfig(
+            mode="group_dro",
+            epochs=100,
+            batch_size=64,
+            use_amp=True,
+            use_cosine_lr=False,
+            early_stopping=False,
+            device_id=dev_id,
+            seed=0,
+        )
+    ).fit(X[ok_tr], y_now[ok_tr], fnames, grp_ids, sample_weights=sw)
+
+    df_ind = evaluate_multi_horizon(
+        {(g_name, 0): y_now[ok_te]},
+        {
+            "season_only": {(g_name, 0): season_m.predict(days[ok_te])},
+            "lightgbm_bands": {(g_name, 0): lgbm_m.predict(X[ok_te])},
+            "spectral_erm": {(g_name, 0): erm_m.predict(X[ok_te])},
+            "spectral_group_dro": {(g_name, 0): dro_m.predict(X[ok_te])},
+        },
+        tile_ids=tile_ids[ok_te],
+        region="locked_IND",
+        ref_model="season_only",
+        n_boot=400,
+        seed=0,
+    )
+
+    coral_report = {}
+    if ok_va.sum() >= 2:
+        print(
+            f"[CORAL:{g_name}] Thresholds: min_region_rows={CORAL_MIN_ROWS}, "
+            f"min_target_var={CORAL_MIN_VAR}, max_region_drop={CORAL_MAX_DROP}",
+            flush=True,
+        )
+        coral_zero = CORALDomainAdapter(
+            CORALConfig(
+                epochs=80,
+                batch_size=64,
+                lambda_coral=0.0,
+                use_amp=True,
+                use_cosine_lr=False,
+                early_stopping=False,
+                device_id=dev_id,
+                seed=0,
+            )
+        ).fit(X[ok_tr], y_now[ok_tr], X[va], fnames)
+        coral_on = CORALDomainAdapter(
+            CORALConfig(
+                epochs=80,
+                batch_size=64,
+                lambda_coral=0.5,
+                use_amp=True,
+                use_cosine_lr=False,
+                early_stopping=False,
+                device_id=dev_id,
+                seed=0,
+            )
+        ).fit(X[ok_tr], y_now[ok_tr], X[va], fnames)
+
+        p_va_before = coral_zero.predict(X[ok_va])
+        p_va_after = coral_on.predict(X[ok_va])
+        audit_before = per_region_bias_audit(
+            y_now[ok_va], p_va_before, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_target_var=CORAL_MIN_VAR
+        )
+        audit_after = per_region_bias_audit(
+            y_now[ok_va], p_va_after, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_target_var=CORAL_MIN_VAR
+        )
+        guard = negative_transfer_guard(
+            audit_before,
+            audit_after,
+            max_allowed_region_drop=CORAL_MAX_DROP,
+            min_region_rows=CORAL_MIN_ROWS,
+            min_target_var=CORAL_MIN_VAR,
+        )
+        val_var = float(np.var(y_now[ok_va], ddof=1)) if ok_va.sum() >= 2 else 0.0
+        coral_report = {
+            "n_val": int(ok_va.sum()),
+            "val_target_var": val_var,
+            "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 else float("nan"),
+            "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 else float("nan"),
+            "val_guard": guard,
+            "locked_ind_r2_before_coral": r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
+            "locked_ind_r2_after_coral": r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
+        }
+
+    pert = run_perturbation_suite(dro_m.predict, X[ok_te], y_now[ok_te], fnames, tile_ids[ok_te], days[ok_te])
+    jit_before = brightness_jitter_sensitivity(erm_m.predict, X[ok_te], fnames)
+    jit_after = brightness_jitter_sensitivity(dro_m.predict, X[ok_te], fnames)
+
+    return g_name, {
+        "device_used": f"cuda:{dev_id}" if torch.cuda.is_available() else "cpu",
+        "locked_ind_metrics": df_ind.to_dict(orient="records"),
+        "brightness_jitter_before_rms": jit_before["max_rms_shift"],
+        "brightness_jitter_after_rms": jit_after["max_rms_shift"],
+        "perturbation_after_group_dro": pert.to_dict(orient="records"),
+        "coral": coral_report,
+    }
+
+
+def run_isolated_method_ablations(
+    X: np.ndarray,
+    Y: np.ndarray,
+    days: np.ndarray,
+    tile_ids: np.ndarray,
+    countries: np.ndarray,
+    lat: np.ndarray,
+    tr: np.ndarray,
+    va: np.ndarray,
+    te: np.ndarray,
+    fnames: list[str],
+    epochs_nn: int = 100,
+    seed: int = 0,
+) -> dict:
+    """
+    Evaluate each PR #11 method change independently (`before` vs `after`) on identical splits:
+      1. `early_stopping`: False vs True (val early stop every 5 epochs, patience 15)
+      2. `lr_schedule`: use_cosine_lr=False vs True
+      3. `batch_size`: 64 vs 512
+      4. `lgbm_trees`: (120, 10) vs (160, 20)
+      5. `cqr_i1_val_split`: full I1 vs 15% internal val carve-out
+      6. `plant_patch_cnn`: BLOCKED_PENDING_GUIDE_APPROVAL (no supervised WRI labels)
+    """
+    y_no2 = Y[:, 0, 0]
+    ok_tr = tr & np.isfinite(y_no2)
+    ok_va = va & np.isfinite(y_no2)
+    ok_te = te & np.isfinite(y_no2)
+
+    albedo = compute_surface_albedo_proxy(X, fnames)
+    probe = SimplicityBiasProbe(alpha=5.0).fit(X[ok_tr], y_no2[ok_tr], fnames)
+    res_tr = probe.residuals(X[ok_tr], y_no2[ok_tr])
+    grp_ids, _ = assign_environment_groups(
+        countries[ok_tr],
+        albedo[ok_tr],
+        lat=lat[ok_tr],
+        albedo_bins=2,
+        min_group_size=6,
+        conflict_mask=(res_tr > float(np.quantile(res_tr, 0.80))),
+    )
+    sw = compute_shortcut_sample_weights(grp_ids, res_tr, group_power=0.75, conflict_boost=1.5)
+
+    def _fit_dro(**overrides) -> dict:
+        kw = dict(mode="group_dro", epochs=epochs_nn, batch_size=64, use_amp=True, use_cosine_lr=False, early_stopping=False, seed=seed)
+        kw.update(overrides)
+        m = GroupDROTrainer(GroupDROConfig(**kw)).fit(
+            X[ok_tr], y_no2[ok_tr], fnames, grp_ids, sample_weights=sw, X_val=X[ok_va], y_val=y_no2[ok_va]
+        )
+        return {
+            "val_r2": r2_score(y_no2[ok_va], m.predict(X[ok_va])),
+            "test_r2": r2_score(y_no2[ok_te], m.predict(X[ok_te])),
+            "epochs_run": len(m.history_),
+        }
+
+    base_dro = _fit_dro()
+    ab_early = _fit_dro(early_stopping=True, eval_interval=5, patience=15)
+    ab_cosine = _fit_dro(use_cosine_lr=True)
+    ab_bs512 = _fit_dro(batch_size=512)
+
+    lgb_before = LightGBMBandsBaseline(n_estimators=120, min_child_samples=10, random_state=seed).fit(X[ok_tr], y_no2[ok_tr], fnames)
+    lgb_after = LightGBMBandsBaseline(n_estimators=160, min_child_samples=20, random_state=seed).fit(X[ok_tr], y_no2[ok_tr], fnames)
+
+    dev_m = tr | va
+    Y_no2_mh = Y[:, :, 0]
+    cal_b = SplitCQRCalibrator(QuantileTrainerConfig(epochs=epochs_nn, horizons=HORIZONS_DAYS, early_stopping=False, seed=seed))
+    cal_b.fit(X[dev_m], Y_no2_mh[dev_m], fnames, tile_ids_dev=tile_ids[dev_m], cal_frac=0.30)
+    cal_a = SplitCQRCalibrator(QuantileTrainerConfig(epochs=epochs_nn, horizons=HORIZONS_DAYS, early_stopping=True, eval_interval=5, patience=15, seed=seed))
+    cal_a.fit(X[dev_m], Y_no2_mh[dev_m], fnames, tile_ids_dev=tile_ids[dev_m], cal_frac=0.30)
+
+    iv80_b = cal_b.predict_interval(X[te], horizon_idx=0, nominal_coverage=0.80)
+    iv80_a = cal_a.predict_interval(X[te], horizon_idx=0, nominal_coverage=0.80)
+
+    return {
+        "early_stopping": {"before": base_dro, "after": ab_early},
+        "lr_schedule": {"before": base_dro, "after": ab_cosine},
+        "batch_size": {"before": base_dro, "after": ab_bs512},
+        "lgbm_trees": {
+            "before": {"n_estimators": 120, "min_child_samples": 10, "val_r2": r2_score(y_no2[ok_va], lgb_before.predict(X[ok_va])), "test_r2": r2_score(y_no2[ok_te], lgb_before.predict(X[ok_te]))},
+            "after": {"n_estimators": 160, "min_child_samples": 20, "val_r2": r2_score(y_no2[ok_va], lgb_after.predict(X[ok_va])), "test_r2": r2_score(y_no2[ok_te], lgb_after.predict(X[ok_te]))},
+        },
+        "cqr_i1_val_split": {
+            "before": evaluate_coverage_with_bootstrap(Y_no2_mh[te, 0], iv80_b.q_lo, iv80_b.q_hi, tile_ids[te], nominal=0.80, tol=0.02),
+            "after": evaluate_coverage_with_bootstrap(Y_no2_mh[te, 0], iv80_a.q_lo, iv80_a.q_hi, tile_ids[te], nominal=0.80, tol=0.02),
+        },
+        "plant_patch_cnn": {"status": "blocked_pending_guide_approval", "before": None, "after": None},
+    }
+
+
+def run_plumes_on_cache(plume_npz_path: str | None) -> dict:
+    if not plume_npz_path or not os.path.isfile(plume_npz_path):
+        return {"status": "skipped_no_plume_cache"}
+
+    z = np.load(plume_npz_path, allow_pickle=False)
+    tiles = sorted({k[:-3] for k in z.files if k.endswith("__X")})
+    plant_tiles = [t for t in tiles if float(np.sum(z[f"{t}__P"])) >= 500.0 and z[f"{t}__X"].shape[0] >= 4]
+    clean_tiles = [t for t in tiles if float(np.sum(z[f"{t}__P"])) < 10.0 and z[f"{t}__X"].shape[0] >= 4]
     if not plant_tiles:
         return {"status": "skipped_no_real_plant_tile"}
 
-    pt = plant_tiles[0]
-    # L1C/L2A blue+vis+SWIR proxy stack: T1(12), B2(1), B3(2), B4(3), B8A(8), B11(10), B12(11)
-    idxs = [12, 1, 2, 3, 8, 10, 11]
-    X_raw = np.maximum(pt["X"][:, idxs].astype(np.float32) / 10000.0, 1e-4)
-    L_stack = np.log(X_raw)
-    contrast = no_wind_reference_contrast(L_stack, target_idx=0, surface_band_indices=(4, 5, 6), n_ref=3)
-    # 4 blue/vis bands (T1, B2, B3, B4) per pixel
+    pt_name = plant_tiles[0]
+    pt_X = z[f"{pt_name}__X"]
+    pt_P = z[f"{pt_name}__P"]
+    # When L1C B02-B04 (indices 13..15 in 18-band schema) exist, prefer homogeneous L1C plume bands;
+    # otherwise fall back cleanly to 15-band schema for backwards compatibility.
+    has_l1c_vis = pt_X.shape[1] >= 18
+    vis_idxs = [12, 13, 14, 15] if has_l1c_vis else [12, 1, 2, 3]
+    idxs = vis_idxs + [8, 10, 11]
+    X_raw = np.maximum(pt_X[:, idxs].astype(np.float32) / 10000.0, 1e-4)
+    contrast = no_wind_reference_contrast(np.log(X_raw), target_idx=0, surface_band_indices=(4, 5, 6), n_ref=3)
     Xp = contrast[:4].reshape(4, -1).T
     ok = np.isfinite(Xp).all(axis=1)
     Xp = Xp[ok]
 
-    # Plume evaluation mask near plant cell center (upsampled 20x20 -> 320x320)
-    P_up = np.repeat(np.repeat(pt["P"] >= 500.0, 16, axis=0), 16, axis=1).ravel()[ok]
+    P_up = np.repeat(np.repeat(pt_P >= 500.0, 16, axis=0), 16, axis=1).ravel()[ok]
     if not P_up.any():
         h = contrast.shape[1]
         yy, xx = np.ogrid[:h, :h]
@@ -240,9 +410,13 @@ def run_plumes_on_real_tiles(raw_tiles: list[dict]) -> dict:
 
     X_nonplant = None
     if clean_tiles:
-        ct = clean_tiles[0]
-        Lc = np.log(np.maximum(ct["X"][:, idxs].astype(np.float32) / 10000.0, 1e-4))
-        cc = no_wind_reference_contrast(Lc, target_idx=0, surface_band_indices=(4, 5, 6), n_ref=3)
+        ct_X = z[f"{clean_tiles[0]}__X"]
+        cc = no_wind_reference_contrast(
+            np.log(np.maximum(ct_X[:, idxs].astype(np.float32) / 10000.0, 1e-4)),
+            target_idx=0,
+            surface_band_indices=(4, 5, 6),
+            n_ref=3,
+        )
         Xc = cc[:4].reshape(4, -1).T
         okc = np.isfinite(Xc).all(axis=1)
         n_m = min(len(Xp), int(okc.sum()))
@@ -253,32 +427,31 @@ def run_plumes_on_real_tiles(raw_tiles: list[dict]) -> dict:
         Xp,
         Xp[~P_up][: min(len(Xp), 6000)],
         P_up,
-        X_nonplant_contrast=X_nonplant[: min(len(Xp), len(X_nonplant))] if X_nonplant is not None else None,
+        X_nonplant_contrast=X_nonplant,
         signature_blue=NO2_BLUE_SIGNATURE,
         signature_placebo_swir=np.array([0.0, 0.0, -1.0, -1.0]),
         k=12,
         seed=0,
     )
-    metrics["plant_tile"] = pt["tile"]
+    metrics["plant_tile"] = pt_name
+    metrics["plume_band_level"] = "homogeneous_L1C_B01_B04" if has_l1c_vis else "mixed_L1C_T1_L2A_B2_B4"
     metrics["n_pixels"] = int(len(Xp))
     return metrics
 
 
-def run_plants_on_real_tiles(raw_tiles: list[dict]) -> dict:
+def run_plants_on_real_tiles(raw_tiles_or_count: list[dict] | int) -> dict:
     """
     F3 (Power Plants) Gate:
     WRI power-plant masks (`P >= 500 MW`) are strictly evaluation-only under Section 4 rules.
     Supervised training of `PlantHead` / `PlantPatchCNN` on WRI labels is disabled and F3 is
     marked blocked pending explicit guide approval.
     """
-    n_eval_tiles = sum(1 for t in raw_tiles if t["X"].shape[0] >= 4)
-    n_pos_cells = sum(int((t["P"] >= 500.0).sum()) for t in raw_tiles if t["X"].shape[0] >= 4)
+    n_tiles = len(raw_tiles_or_count) if isinstance(raw_tiles_or_count, list) else int(raw_tiles_or_count)
     return {
         "status": "blocked_pending_guide_approval",
         "f3_gate": "BLOCKED",
         "reason": "WRI plant masks (P >= 500 MW) are evaluation-only; supervised training in PlantHead/PlantPatchCNN is prohibited without guide approval.",
-        "wri_eval_tiles": int(n_eval_tiles),
-        "wri_eval_positive_cells": int(n_pos_cells),
+        "wri_eval_tiles": n_tiles,
         "retired_unapproved_runs": {
             "gpu_run_ap_after": 0.015689,
             "v3_cpu_run_ap_after": 0.011618,
@@ -288,31 +461,60 @@ def run_plants_on_real_tiles(raw_tiles: list[dict]) -> dict:
     }
 
 
-def main() -> int:
+def run_cqr_worker(payload: dict) -> list[dict]:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+    X, Y_no2, fnames = payload["X"], payload["Y_no2"], payload["fnames"]
+    tile_ids, dev_m, te = payload["tile_ids"], payload["dev_m"], payload["te"]
+    dev_id = payload["device_id"]
+
+    cqr_results = []
+    if dev_m.sum() >= 20 and te.sum() >= 6:
+        cal = SplitCQRCalibrator(
+            QuantileTrainerConfig(
+                epochs=90,
+                batch_size=64,
+                horizons=HORIZONS_DAYS,
+                use_amp=True,
+                use_cosine_lr=False,
+                early_stopping=False,
+                device_id=dev_id,
+                seed=0,
+            )
+        )
+        cal.fit(X[dev_m], Y_no2[dev_m], fnames, tile_ids_dev=tile_ids[dev_m], cal_frac=0.30)
+        for h_i, h_days in enumerate(HORIZONS_DAYS):
+            if not np.isfinite(Y_no2[te, h_i]).any():
+                continue
+            iv80 = cal.predict_interval(X[te], horizon_idx=h_i, nominal_coverage=0.80)
+            iv95 = cal.predict_interval(X[te], horizon_idx=h_i, nominal_coverage=0.95)
+            c80 = evaluate_coverage_with_bootstrap(Y_no2[te, h_i], iv80.q_lo, iv80.q_hi, tile_ids[te], nominal=0.80, tol=0.02)
+            c95 = evaluate_coverage_with_bootstrap(Y_no2[te, h_i], iv95.q_lo, iv95.q_hi, tile_ids[te], nominal=0.95, tol=0.01)
+            cqr_results.append({"lead_days": h_days, "cov80": c80, "cov95": c95})
+    return cqr_results
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Decoupled Kaggle T4x2 GPU runner (pure speedups; strict locked splits).")
+    ap.add_argument("--cache-dir", action="append", default=[])
+    ap.add_argument("--ablate-methods", action="store_true", help="Run isolated per-method before/after ablations.")
+    args = ap.parse_args(argv)
+
     t0 = time.time()
     out_dir = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.join(REPO_ROOT, "runs", "kaggle_eval")
     os.makedirs(out_dir, exist_ok=True)
-    world_dir = os.path.join(out_dir, "world_tiles")
 
-    print(f"[GPU] CUDA available={torch.cuda.is_available()} count={torch.cuda.device_count()}", flush=True)
-    if torch.cuda.is_available():
-        print(f"[GPU] Device: {torch.cuda.get_device_name(0)}", flush=True)
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    print(f"[GPU] CUDA={torch.cuda.is_available()} count={n_gpus}", flush=True)
+    for gi in range(n_gpus):
+        print(f"[GPU] cuda:{gi} -> {torch.cuda.get_device_name(gi)}", flush=True)
 
-    inputs_info = inspect_kaggle_inputs()
-    print(f"[Inputs] {inputs_info}", flush=True)
-
-    extracted = extract_curated_world_tiles(world_dir, nmax_scenes=6, max_minutes=28.0)
-    data = load_real_world_stack(world_dir)
+    data = load_decoupled_cache(out_dir=out_dir, extra_dirs=tuple(args.cache_dir))
     if data is None:
-        print("[ERROR] No real world tiles available; cannot run real satellite evaluation.", flush=True)
+        print("[ERROR] No pre-extracted cache found (`subcells_5500m.npz` or `w_*.npz`); live COG downloads are disabled on GPU.", flush=True)
         return 1
 
-    print(
-        f"[Dataset] Real samples={len(data['X'])}, countries={sorted(set(data['countries']))}, tiles={len(set(data['tile_ids']))}",
-        flush=True,
-    )
-
-    # Phase 0 strict locked splits (IND/TN strictly held out in test_fold=0; zero test/val fallbacks)
+    # Strict Phase 0 locked IND/TN & validation checks (ZERO fallback)
     splits = build_split_assignments(
         countries=data["countries"],
         lat=data["lat"],
@@ -335,174 +537,81 @@ def main() -> int:
         min_val=4,
         min_train=12,
     )
-    tr = splits["train"]
-    va = splits["val"]
-    te = splits["locked_test"]
+    tr, va, te = splits["train"], splits["val"], splits["locked_test"]
 
     X, Y, days = data["X"], data["Y"], data["days"]
     fnames = data["feature_names"]
     albedo = compute_surface_albedo_proxy(X, fnames)
 
-    # Multi-gas, multi-horizon evaluation (Branches 2 & 5 & 6)
-    gas_summaries = {}
-    for g_idx, g_name in enumerate(GASES):
-        y_now = Y[:, 0, g_idx]  # same-day lead=0
-        ok_tr = tr & np.isfinite(y_now)
-        ok_te = te & np.isfinite(y_now)
-        if ok_tr.sum() < 12 or ok_te.sum() < 6:
-            gas_summaries[g_name] = {"status": "insufficient_samples", "n_tr": int(ok_tr.sum()), "n_te": int(ok_te.sum())}
-            continue
-
-        season_m = SeasonOnlyBaseline().fit(days[ok_tr], y_now[ok_tr])
-        lgbm_m = LightGBMBandsBaseline(n_estimators=120, min_child_samples=10, random_state=0).fit(X[ok_tr], y_now[ok_tr], fnames)
-        probe = SimplicityBiasProbe(alpha=5.0).fit(X[ok_tr], y_now[ok_tr], fnames)
-        res_tr = probe.residuals(X[ok_tr], y_now[ok_tr])
-        grp_ids, _ = assign_environment_groups(
-            data["countries"][ok_tr],
-            albedo[ok_tr],
-            lat=data["lat"][ok_tr],
-            albedo_bins=2,
-            min_group_size=6,
-            conflict_mask=(res_tr > float(np.quantile(res_tr, 0.80))),
-        )
-        sw = compute_shortcut_sample_weights(grp_ids, res_tr, group_power=0.75, conflict_boost=1.5)
-
-        erm_m = GroupDROTrainer(GroupDROConfig(mode="erm", epochs=100, dropout=0.0, weight_decay=1e-3, brightness_jitter_std=0.0, seed=0)).fit(
-            X[ok_tr], y_now[ok_tr], fnames, grp_ids
-        )
-        dro_m = GroupDROTrainer(GroupDROConfig(mode="group_dro", epochs=100, seed=0)).fit(
-            X[ok_tr], y_now[ok_tr], fnames, grp_ids, sample_weights=sw
-        )
-
-        # Evaluate via Phase 0 protocol + 95% tile-block bootstrap CIs on locked IND
-        df_ind = evaluate_multi_horizon(
-            {(g_name, 0): y_now[ok_te]},
-            {
-                "season_only": {(g_name, 0): season_m.predict(days[ok_te])},
-                "lightgbm_bands": {(g_name, 0): lgbm_m.predict(X[ok_te])},
-                "spectral_erm": {(g_name, 0): erm_m.predict(X[ok_te])},
-                "spectral_group_dro": {(g_name, 0): dro_m.predict(X[ok_te])},
-            },
-            tile_ids=data["tile_ids"][ok_te],
-            region="locked_IND",
-            ref_model="season_only",
-            n_boot=400,
-            seed=0,
-        )
-
-        # Branch 5: Controlled Deep CORAL comparison (lambda_coral=0.0 vs 0.5, identical CORALDomainAdapter/seed/settings)
-        # Stated pre-run thresholds for adoption guard: min_region_rows=20, min_target_var=1e-2, max_allowed_region_drop=0.03
-        CORAL_MIN_ROWS = 20
-        CORAL_MIN_VAR = 1e-2
-        CORAL_MAX_DROP = 0.03
-        ok_va = va & np.isfinite(y_now)
-        coral_report = {}
-        if ok_va.sum() >= 2:
-            print(
-                f"[CORAL:{g_name}] Thresholds: min_region_rows={CORAL_MIN_ROWS}, "
-                f"min_target_var={CORAL_MIN_VAR}, max_region_drop={CORAL_MAX_DROP}",
-                flush=True,
-            )
-            coral_zero = CORALDomainAdapter(CORALConfig(epochs=80, lambda_coral=0.0, seed=0)).fit(
-                X[ok_tr], y_now[ok_tr], X[va], fnames
-            )
-            coral_on = CORALDomainAdapter(CORALConfig(epochs=80, lambda_coral=0.5, seed=0)).fit(
-                X[ok_tr], y_now[ok_tr], X[va], fnames
-            )
-            p_va_before = coral_zero.predict(X[ok_va])
-            p_va_after = coral_on.predict(X[ok_va])
-            audit_before = per_region_bias_audit(
-                y_now[ok_va],
-                p_va_before,
-                data["countries"][ok_va],
-                min_region_rows=CORAL_MIN_ROWS,
-                min_target_var=CORAL_MIN_VAR,
-            )
-            audit_after = per_region_bias_audit(
-                y_now[ok_va],
-                p_va_after,
-                data["countries"][ok_va],
-                min_region_rows=CORAL_MIN_ROWS,
-                min_target_var=CORAL_MIN_VAR,
-            )
-            guard = negative_transfer_guard(
-                audit_before,
-                audit_after,
-                max_allowed_region_drop=CORAL_MAX_DROP,
-                min_region_rows=CORAL_MIN_ROWS,
-                min_target_var=CORAL_MIN_VAR,
-            )
-            val_var = float(np.var(y_now[ok_va], ddof=1)) if ok_va.sum() >= 2 else 0.0
-            coral_report = {
-                "n_val": int(ok_va.sum()),
-                "val_target_var": val_var,
-                "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 else float("nan"),
-                "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 else float("nan"),
-                "val_guard": guard,
-                "locked_ind_r2_before_coral": r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
-                "locked_ind_r2_after_coral": r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
-            }
-
-        pert = run_perturbation_suite(dro_m.predict, X[ok_te], y_now[ok_te], fnames, data["tile_ids"][ok_te], days[ok_te])
-        jit_before = brightness_jitter_sensitivity(erm_m.predict, X[ok_te], fnames)
-        jit_after = brightness_jitter_sensitivity(dro_m.predict, X[ok_te], fnames)
-
-        gas_summaries[g_name] = {
-            "locked_ind_metrics": df_ind.to_dict(orient="records"),
-            "brightness_jitter_before_rms": jit_before["max_rms_shift"],
-            "brightness_jitter_after_rms": jit_after["max_rms_shift"],
-            "perturbation_after_group_dro": pert.to_dict(orient="records"),
-            "coral": coral_report,
+    gas_jobs = [
+        {
+            "g_name": g_name,
+            "device_id": (g_idx % max(n_gpus, 1)),
+            "X": X,
+            "Y_gas": Y[:, 0, g_idx],
+            "days": days,
+            "fnames": fnames,
+            "albedo": albedo,
+            "countries": data["countries"],
+            "tile_ids": data["tile_ids"],
+            "lat": data["lat"],
+            "tr": tr,
+            "va": va,
+            "te": te,
         }
+        for g_idx, g_name in enumerate(GASES)
+    ]
 
-    # Branch 6: Multi-horizon Split CQR on NO2 across [0, 5, 15, 30, 60, 120] days
-    Y_no2 = Y[:, :, 0]  # (N, 6)
-    dev_m = tr | va
-    cqr_results = []
-    if dev_m.sum() >= 20 and te.sum() >= 6:
-        cal = SplitCQRCalibrator(QuantileTrainerConfig(epochs=90, horizons=HORIZONS_DAYS, seed=0))
-        cal.fit(X[dev_m], Y_no2[dev_m], fnames, tile_ids_dev=data["tile_ids"][dev_m], cal_frac=0.30)
-        for h_i, h_days in enumerate(HORIZONS_DAYS):
-            if not np.isfinite(Y_no2[te, h_i]).any():
-                continue
-            iv80 = cal.predict_interval(X[te], horizon_idx=h_i, nominal_coverage=0.80)
-            iv95 = cal.predict_interval(X[te], horizon_idx=h_i, nominal_coverage=0.95)
-            c80 = evaluate_coverage_with_bootstrap(Y_no2[te, h_i], iv80.q_lo, iv80.q_hi, data["tile_ids"][te], nominal=0.80, tol=0.02)
-            c95 = evaluate_coverage_with_bootstrap(Y_no2[te, h_i], iv95.q_lo, iv95.q_hi, data["tile_ids"][te], nominal=0.95, tol=0.01)
-            cqr_results.append({"lead_days": h_days, "cov80": c80, "cov95": c95})
+    gas_summaries: dict[str, dict] = {}
+    if n_gpus >= 2:
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=min(2, n_gpus), mp_context=ctx) as ex:
+            for fut in as_completed([ex.submit(_train_single_gas_worker, job) for job in gas_jobs]):
+                gn, res = fut.result()
+                gas_summaries[gn] = res
+    else:
+        for job in gas_jobs:
+            gn, res = _train_single_gas_worker(job)
+            gas_summaries[gn] = res
 
-    plume_res = run_plumes_on_real_tiles(data["raw_tiles"])
-    plant_res = run_plants_on_real_tiles(data["raw_tiles"])
+    cqr_results = run_cqr_worker(
+        {
+            "X": X,
+            "Y_no2": Y[:, :, 0],
+            "fnames": fnames,
+            "tile_ids": data["tile_ids"],
+            "dev_m": (tr | va),
+            "te": te,
+            "device_id": 1 if n_gpus >= 2 else 0,
+        }
+    )
+    plume_res = run_plumes_on_cache(data["plume_npz"])
+    plant_res = run_plants_on_real_tiles(len(set(data["tile_ids"])))
+
+    method_ablations = (
+        run_isolated_method_ablations(
+            X, Y, days, data["tile_ids"], data["countries"], data["lat"], tr, va, te, fnames
+        )
+        if args.ablate_methods
+        else {"status": "not_run_pass_--ablate-methods"}
+    )
 
     summary = {
         "runtime_sec": round(time.time() - t0, 1),
-        "cuda_device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
-        "kaggle_inputs": inputs_info,
-        "tiles_extracted": len(extracted),
+        "cuda_devices": [torch.cuda.get_device_name(i) for i in range(n_gpus)] or ["cpu"],
+        "kaggle_inputs": data["inputs_info"],
+        "n_subcells_5500m": int(len(X)),
+        "n_tiles": int(len(set(data["tile_ids"]))),
         "split_counts": {k: int(v.sum()) for k, v in splits.items() if k != "folds"},
         "gas_summaries": gas_summaries,
         "plumes_cmfsat": plume_res,
         "plants_flicker": plant_res,
         "cqr_no2_horizons": cqr_results,
+        "isolated_method_ablations": method_ablations,
     }
 
-    json_path = os.path.join(out_dir, "airq_kaggle_results.json")
-    with open(json_path, "w", encoding="utf-8") as f:
+    with open(os.path.join(out_dir, "airq_kaggle_results.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, default=str)
-
-    md_lines = [
-        "# AirQ-CV Kaggle GPU Run Summary",
-        f"- **Device:** `{summary['cuda_device']}` | **Runtime:** `{summary['runtime_sec']}s`",
-        f"- **World Tiles:** `{summary['tiles_extracted']}` | **Splits:** `{summary['split_counts']}`",
-        "",
-        "## Plumes (Clustered CMFsat)",
-        f"```json\n{json.dumps(plume_res, indent=2, default=str)}\n```",
-        "",
-        "## Power Plants (Temporal Flicker Mining)",
-        f"```json\n{json.dumps(plant_res, indent=2, default=str)}\n```",
-    ]
-    with open(os.path.join(out_dir, "KAGGLE_RUN_SUMMARY.md"), "w", encoding="utf-8") as f:
-        f.write("\n".join(md_lines))
 
     print(json.dumps(summary, indent=2, default=str)[:4000], flush=True)
     return 0

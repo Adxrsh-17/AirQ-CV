@@ -93,6 +93,12 @@ class CORALConfig:
     weight_decay: float = 1e-2
     lambda_coral: float = 1.0  # tuned strictly on validation regions, never on locked test
     layer_weights: tuple[float, float] = (0.5, 1.0)
+    use_amp: bool = True
+    device_id: int | None = None
+    use_cosine_lr: bool = False
+    early_stopping: bool = False
+    eval_interval: int = 5
+    patience: int = 15
     seed: int = 0
 
 
@@ -122,6 +128,8 @@ class CORALDomainAdapter:
         X_target_unlabeled: np.ndarray,
         feature_names: Sequence[str],
         source_weights: np.ndarray | None = None,
+        X_val_sup: np.ndarray | None = None,
+        y_val_sup: np.ndarray | None = None,
     ) -> "CORALDomainAdapter":
         assert_no_crutch_features(feature_names)
         cfg = self.config
@@ -148,40 +156,83 @@ class CORALDomainAdapter:
         ws = ws / np.maximum(np.mean(ws), 1e-6)
         y_var = float(max(np.var(ys), 1e-4))
 
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            dev_idx = 0 if cfg.device_id is None else int(cfg.device_id) % torch.cuda.device_count()
+            dev = torch.device(f"cuda:{dev_idx}")
+            torch.backends.cudnn.benchmark = True
+        else:
+            dev = torch.device("cpu")
         self._device = dev
+        use_amp = bool(cfg.use_amp and dev.type == "cuda")
         self._model = CORALSpectralNet(Zs.shape[1], cfg.hidden_dim, cfg.dropout).to(dev)
         opt = torch.optim.AdamW(self._model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        sched = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.05)
+            if cfg.use_cosine_lr
+            else None
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-        Xt_s = torch.from_numpy(Zs).to(dev)
-        yt_s = torch.from_numpy(ys).to(dev)
-        wt_s = torch.from_numpy(ws).to(dev)
-        Xt_t = torch.from_numpy(Zt).to(dev)
+        if dev.type == "cuda":
+            Xt_s = torch.from_numpy(Zs).pin_memory().to(dev, non_blocking=True)
+            yt_s = torch.from_numpy(ys).pin_memory().to(dev, non_blocking=True)
+            wt_s = torch.from_numpy(ws).pin_memory().to(dev, non_blocking=True)
+            Xt_t = torch.from_numpy(Zt).pin_memory().to(dev, non_blocking=True)
+        else:
+            Xt_s = torch.from_numpy(Zs).to(dev)
+            yt_s = torch.from_numpy(ys).to(dev)
+            wt_s = torch.from_numpy(ws).to(dev)
+            Xt_t = torch.from_numpy(Zt).to(dev)
+
+        Xv_t = yv_t = None
+        if cfg.early_stopping and X_val_sup is not None and y_val_sup is not None:
+            ok_v = np.isfinite(y_val_sup) & np.isfinite(X_val_sup).all(axis=1)
+            if ok_v.sum() >= 4:
+                Xv_t = torch.from_numpy(self._preprocess(X_val_sup[ok_v], fit_stats=False)).to(dev)
+                yv_t = torch.from_numpy(np.asarray(y_val_sup[ok_v], dtype=np.float32)).to(dev)
 
         n_s, n_t = len(Zs), len(Zt)
         bs = min(cfg.batch_size, n_s)
         self.history_ = []
+        best_val = float("inf")
+        best_state = None
+        stale_epochs = 0
 
         for ep in range(cfg.epochs):
             self._model.train()
             perm = rng.permutation(n_s)
             sup_hist, cor_hist = [], []
+            stepped = False
             for start in range(0, n_s, bs):
                 idx_s = perm[start : start + bs]
                 idx_t = rng.integers(0, n_t, size=max(min(bs, n_t), 4))
-                pred_s, feats_s = self._model.forward_features(Xt_s[idx_s])
-                _, feats_t = self._model.forward_features(Xt_t[idx_t])
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    pred_s, feats_s = self._model.forward_features(Xt_s[idx_s])
+                    _, feats_t = self._model.forward_features(Xt_t[idx_t])
 
-                sup = (((pred_s - yt_s[idx_s]) ** 2) * wt_s[idx_s]).mean() / y_var
-                cor = multi_layer_coral_loss(feats_s, feats_t, layer_weights=cfg.layer_weights)
+                # Keep CORAL covariance & reductions strictly in fp32
+                sup = (((pred_s.float() - yt_s[idx_s]) ** 2) * wt_s[idx_s]).mean() / y_var
+                cor = multi_layer_coral_loss(
+                    [f.float() for f in feats_s],
+                    [f.float() for f in feats_t],
+                    layer_weights=cfg.layer_weights,
+                )
                 loss = sup + float(cfg.lambda_coral) * cor
 
-                opt.zero_grad()
-                loss.backward()
+                opt.zero_grad(set_to_none=True)
+                prev_scale = scaler.get_scale() if use_amp else None
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(self._model.parameters(), 2.0)
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
+                if (not use_amp) or scaler.get_scale() >= prev_scale:
+                    stepped = True
                 sup_hist.append(float(sup.detach()))
                 cor_hist.append(float(cor.detach()))
+
+            if sched is not None and stepped:
+                sched.step()
 
             self.history_.append(
                 {
@@ -190,6 +241,22 @@ class CORALDomainAdapter:
                     "coral_loss": float(np.mean(cor_hist)),
                 }
             )
+
+            if cfg.early_stopping and Xv_t is not None and ((ep + 1) % max(cfg.eval_interval, 1) == 0 or ep == cfg.epochs - 1):
+                self._model.eval()
+                with torch.no_grad():
+                    v_loss = float(F.mse_loss(self._model(Xv_t).float(), yv_t).item())
+                if v_loss < best_val - 1e-6:
+                    best_val = v_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in self._model.state_dict().items()}
+                    stale_epochs = 0
+                else:
+                    stale_epochs += cfg.eval_interval
+                    if stale_epochs >= cfg.patience:
+                        break
+
+        if best_state is not None:
+            self._model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
         return self
 
     def predict(self, X: np.ndarray) -> np.ndarray:
