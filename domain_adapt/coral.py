@@ -276,31 +276,42 @@ def per_region_bias_audit(
     regions: Sequence[str],
     y_season: np.ndarray | None = None,
     min_region_rows: int = 20,
-    min_target_var: float = 1e-2,
+    min_var_ratio: float = 0.05,
+    ref_target_var: float | None = None,
 ) -> pd.DataFrame:
     """
     Kshirsagar et al. §4.2 geographic bias breakdown across regions/climates.
-    Logs sample count `n`, sample target variance `target_var`, `R2`, and marks regions
-    below `min_region_rows` or `min_target_var` as `inconclusive=True`.
+    Uses a unit-independent variance threshold: `var(y_region) >= min_var_ratio * ref_target_var`
+    (where `ref_target_var` defaults to pooled finite target variance if omitted).
     """
     yt = np.asarray(y_true, dtype=np.float64)
     yp = np.asarray(y_pred, dtype=np.float64)
     regs = np.asarray(regions, dtype=str)
+    all_ok = np.isfinite(yt) & np.isfinite(yp)
+    ref_var = (
+        float(ref_target_var)
+        if ref_target_var is not None
+        else (float(np.var(yt[all_ok], ddof=1)) if int(all_ok.sum()) >= 2 else 0.0)
+    )
     rows = []
     for reg in sorted(np.unique(regs)):
         mk = regs == reg
-        ok = mk & np.isfinite(yt) & np.isfinite(yp)
+        ok = mk & all_ok
         n = int(ok.sum())
         if n == 0:
             continue
         t_var = float(np.var(yt[ok], ddof=1)) if n >= 2 else 0.0
-        r2_val = r2_score(yt[ok], yp[ok]) if (n >= 2 and t_var > 1e-12) else float("nan")
-        inconclusive = bool((n < int(min_region_rows)) or (t_var < float(min_target_var)))
+        var_ratio = float(t_var / ref_var) if ref_var > 1e-30 else 0.0
+        degenerate = t_var <= 1e-12 * max(ref_var, 1e-30)
+        r2_val = r2_score(yt[ok], yp[ok]) if (n >= 2 and not degenerate) else float("nan")
+        inconclusive = bool((n < int(min_region_rows)) or degenerate or (var_ratio < float(min_var_ratio)))
         rows.append(
             {
                 "region": str(reg),
                 "n": n,
                 "target_var": t_var,
+                "ref_target_var": ref_var,
+                "var_ratio": var_ratio,
                 "R2": r2_val,
                 "RMSE": float(np.sqrt(np.mean((yt[ok] - yp[ok]) ** 2))),
                 "mean_bias": float(np.mean(yp[ok] - yt[ok])),
@@ -316,16 +327,16 @@ def negative_transfer_guard(
     audit_after: pd.DataFrame,
     max_allowed_region_drop: float = 0.03,
     min_region_rows: int = 20,
-    min_target_var: float = 1e-2,
+    min_var_ratio: float = 0.05,
 ) -> dict:
     """
-    Guard against Kshirsagar et al. §4.3 negative transfer and small-sample variance distortion.
-    Accepts CORAL only when every region meets `min_region_rows` & `min_target_var`,
-    mean R2 improves, and worst-region R2 drop stays within `max_allowed_region_drop`.
+    Guard against Kshirsagar et al. §4.3 negative transfer and unit-independent small-variance
+    distortion. Accepts CORAL only when every region satisfies `n >= min_region_rows` and
+    `var_ratio >= min_var_ratio`, mean R2 improves, and worst-region R2 drop is within tolerance.
     """
     thresholds = {
         "min_region_rows": int(min_region_rows),
-        "min_target_var": float(min_target_var),
+        "min_var_ratio": float(min_var_ratio),
         "max_allowed_region_drop": float(max_allowed_region_drop),
     }
     merged = audit_before.merge(audit_after, on="region", suffixes=("_before", "_after"))
@@ -345,10 +356,13 @@ def negative_transfer_guard(
     for row in merged.itertuples():
         n_reg = int(getattr(row, "n_before"))
         t_var = float(getattr(row, "target_var_before", 0.0))
+        ref_var = float(getattr(row, "ref_target_var_before", 0.0))
+        var_ratio = float(getattr(row, "var_ratio_before", 0.0))
+        row_inc = bool(getattr(row, "inconclusive_before", False))
         r2_b = float(row.R2_before)
         r2_a = float(row.R2_after)
         dr2 = float(r2_a - r2_b) if (np.isfinite(r2_b) and np.isfinite(r2_a)) else float("nan")
-        inc = bool((n_reg < int(min_region_rows)) or (t_var < float(min_target_var)) or (not np.isfinite(dr2)))
+        inc = bool(row_inc or (n_reg < int(min_region_rows)) or (var_ratio < float(min_var_ratio)) or (not np.isfinite(dr2)))
         if inc:
             inc_regions.append(str(row.region))
         per_region.append(
@@ -356,6 +370,8 @@ def negative_transfer_guard(
                 "region": str(row.region),
                 "n": n_reg,
                 "target_var": t_var,
+                "ref_target_var": ref_var,
+                "var_ratio": var_ratio,
                 "r2_before": r2_b,
                 "r2_after": r2_a,
                 "delta_r2": dr2,

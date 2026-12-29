@@ -126,7 +126,8 @@ def temporal_split_mask(
     }
 
 
-FIXED_VAL_COUNTRIES: tuple[str, ...] = ("DEU", "ZAF", "BRA", "JPN")
+FIXED_VAL_COUNTRIES: tuple[str, ...] = ("ITA", "MAR", "BRA", "JPN", "CAN")
+FIXED_UNSEEN_TEST_COUNTRIES: tuple[str, ...] = ("AUS", "KOR", "ARG", "EGY", "TUR")
 FIXED_LOCKED_TEST_COUNTRIES: tuple[str, ...] = ("IND",)
 
 
@@ -175,19 +176,30 @@ def build_split_assignments(
     dev_end_yyyymmdd: int = 20241231,
     test_start_yyyymmdd: int = 20250101,
     fixed_val_countries: Sequence[str] | None = None,
+    fixed_unseen_test_countries: Sequence[str] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Assign each sample to train / val / locked_test / excluded_buffer without spatial or temporal leaks."""
+    """
+    Assign each sample to train / val / locked_test / unseen_country_test / forward_test / excluded_buffer
+    without spatial or temporal leaks.
+    """
     if fixed_val_countries is None and (val_fold == test_fold or not (0 <= val_fold < n_folds)):
         raise ValueError(f"val_fold ({val_fold}) must be distinct from test_fold ({test_fold}) in [0, {n_folds})")
 
     c_arr = np.asarray(countries, dtype=str)
     folds = make_country_folds(c_arr, n_folds=n_folds, locked_countries=locked_countries, test_fold=test_fold)
     is_locked_geo = folds == test_fold
-    near_locked = spatial_buffer_mask(lat, lon, is_locked_geo, buffer_km=buffer_km) & (~is_locked_geo)
-    if fixed_val_countries is not None:
-        is_val_geo = np.isin(c_arr, list(fixed_val_countries)) & (~is_locked_geo)
+    if fixed_unseen_test_countries is not None:
+        is_unseen_geo = np.isin(c_arr, list(fixed_unseen_test_countries)) & (~is_locked_geo)
     else:
-        is_val_geo = (folds == val_fold) & (~is_locked_geo)
+        unseen_fold = 2 if n_folds > 2 and val_fold != 2 else (1 if val_fold != 1 else 0)
+        is_unseen_geo = (folds == unseen_fold) & (~is_locked_geo) if unseen_fold != test_fold else np.zeros(len(folds), dtype=bool)
+    if fixed_val_countries is not None:
+        is_val_geo = np.isin(c_arr, list(fixed_val_countries)) & (~is_locked_geo) & (~is_unseen_geo)
+    else:
+        is_val_geo = (folds == val_fold) & (~is_locked_geo) & (~is_unseen_geo)
+
+    near_locked = spatial_buffer_mask(lat, lon, is_locked_geo, buffer_km=buffer_km) & (~is_locked_geo)
+    near_unseen = spatial_buffer_mask(lat, lon, is_unseen_geo, buffer_km=buffer_km) & (~is_unseen_geo)
     near_val = spatial_buffer_mask(lat, lon, is_val_geo, buffer_km=buffer_km) & (~is_val_geo)
 
     if days is not None:
@@ -198,19 +210,20 @@ def build_split_assignments(
         is_dev_time = np.ones(len(folds), dtype=bool)
         is_test_time = np.ones(len(folds), dtype=bool)
 
-    train_mask = (~is_locked_geo) & (~near_locked) & (~is_val_geo) & (~near_val) & is_dev_time
+    train_mask = (~is_locked_geo) & (~near_locked) & (~is_unseen_geo) & (~near_unseen) & (~is_val_geo) & (~near_val) & is_dev_time
     val_mask = is_val_geo & is_dev_time
-    # Locked test evaluates on locked countries across dev/test OR strictly forward test windows
     locked_test_mask = is_locked_geo & is_test_time
-    forward_test_mask = (~is_locked_geo) & (~near_locked) & is_test_time
+    unseen_country_test_mask = is_unseen_geo & is_dev_time
+    forward_test_mask = (~is_locked_geo) & (~near_locked) & (~is_unseen_geo) & (~is_val_geo) & is_test_time
 
     return {
         "folds": folds,
         "train": train_mask,
         "val": val_mask,
         "locked_test": locked_test_mask,
+        "unseen_country_test": unseen_country_test_mask,
         "forward_test": forward_test_mask,
-        "excluded_buffer": near_locked | near_val,
+        "excluded_buffer": near_locked | near_unseen | near_val,
     }
 
 
@@ -222,11 +235,13 @@ def validate_strict_locked_splits(
     require_india: bool = True,
     require_tamil_nadu: bool = True,
     min_locked_test: int = 1,
+    min_unseen_country_test: int = 0,
+    min_forward_test: int = 0,
     min_val: int = 1,
     min_train: int = 1,
 ) -> None:
     """
-    Fail loudly if locked India/TN test data or validation split is missing.
+    Fail loudly if locked India/TN, unseen-country, forward-time, or validation split is missing.
     Never allow fallback to non-IND test folds or random/ad-hoc validation slicing.
     """
     c_arr = np.asarray(countries, dtype=str)
@@ -241,6 +256,14 @@ def validate_strict_locked_splits(
     if int(np.sum(splits["locked_test"])) < int(min_locked_test):
         raise RuntimeError(
             f"Locked IND test split has only {int(np.sum(splits['locked_test']))} samples (< {min_locked_test}); refusing fallback."
+        )
+    if int(np.sum(splits["unseen_country_test"])) < int(min_unseen_country_test):
+        raise RuntimeError(
+            f"Unseen-country test split has only {int(np.sum(splits['unseen_country_test']))} samples (< {min_unseen_country_test})."
+        )
+    if int(np.sum(splits["forward_test"])) < int(min_forward_test):
+        raise RuntimeError(
+            f"Forward time split has only {int(np.sum(splits['forward_test']))} samples (< {min_forward_test})."
         )
     if int(np.sum(splits["val"])) < int(min_val):
         raise RuntimeError(

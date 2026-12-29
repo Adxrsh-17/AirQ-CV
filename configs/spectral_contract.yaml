@@ -128,7 +128,8 @@ evaluation_splits:
   horizons_days: [0, 5, 15, 30, 60, 120]
   curve_tiers_days: [10, 30, 60]
   n_country_folds: 5
-  fixed_val_countries: ["DEU", "ZAF", "BRA", "JPN"]
+  fixed_val_countries: ["ITA", "MAR", "BRA", "JPN", "CAN"]
+  fixed_unseen_test_countries: ["AUS", "KOR", "ARG", "EGY", "TUR"]
   locked_test_countries: ["IND"]
   locked_test_fold: 0
   border_buffer_km: 250.0

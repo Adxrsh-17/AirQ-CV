@@ -56,6 +56,7 @@ from phase0.baselines import (
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
 from phase0.splits import (
     FIXED_LOCKED_TEST_COUNTRIES,
+    FIXED_UNSEEN_TEST_COUNTRIES,
     FIXED_VAL_COUNTRIES,
     build_split_assignments,
     select_nested_curve_tiers,
@@ -77,7 +78,7 @@ from shortcuts.benchmark import FEATURE_NAMES_S2_AUX
 
 
 CORAL_MIN_ROWS = 20
-CORAL_MIN_VAR = 1e-2
+CORAL_MIN_VAR_RATIO = 0.05  # dimensionless: var(region) >= 5% of global training target variance
 CORAL_MAX_DROP = 0.03
 
 
@@ -192,11 +193,15 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
     lat = payload["lat"]
     tr = payload["tr"]
     va = payload["va"]
-    te = payload["te"]
+    te_locked = payload["te_locked"]
+    te_unseen = payload["te_unseen"]
+    te_forward = payload["te_forward"]
 
     ok_tr = tr & np.isfinite(y_now)
     ok_va = va & np.isfinite(y_now)
-    ok_te = te & np.isfinite(y_now)
+    ok_te = te_locked & np.isfinite(y_now)
+    ok_unseen = te_unseen & np.isfinite(y_now)
+    ok_fwd = te_forward & np.isfinite(y_now)
     if ok_tr.sum() < 12 or ok_te.sum() < 6:
         return g_name, {"status": "insufficient_samples", "n_tr": int(ok_tr.sum()), "n_te": int(ok_te.sum())}
 
@@ -244,26 +249,34 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
         )
     ).fit(X[ok_tr], y_now[ok_tr], fnames, grp_ids, sample_weights=sw)
 
-    df_ind = evaluate_multi_horizon(
-        {(g_name, 0): y_now[ok_te]},
-        {
-            "season_only": {(g_name, 0): season_m.predict(days[ok_te])},
-            "lightgbm_bands": {(g_name, 0): lgbm_m.predict(X[ok_te])},
-            "spectral_erm": {(g_name, 0): erm_m.predict(X[ok_te])},
-            "spectral_group_dro": {(g_name, 0): dro_m.predict(X[ok_te])},
-        },
-        tile_ids=tile_ids[ok_te],
-        region="locked_IND",
-        ref_model="season_only",
-        n_boot=400,
-        seed=0,
-    )
+    def _eval_split(mask: np.ndarray, reg_label: str) -> list[dict]:
+        if mask.sum() < 4:
+            return []
+        return evaluate_multi_horizon(
+            {(g_name, 0): y_now[mask]},
+            {
+                "season_only": {(g_name, 0): season_m.predict(days[mask])},
+                "lightgbm_bands": {(g_name, 0): lgbm_m.predict(X[mask])},
+                "spectral_erm": {(g_name, 0): erm_m.predict(X[mask])},
+                "spectral_group_dro": {(g_name, 0): dro_m.predict(X[mask])},
+            },
+            tile_ids=tile_ids[mask],
+            region=reg_label,
+            ref_model="season_only",
+            n_boot=400,
+            seed=0,
+        ).to_dict(orient="records")
+
+    locked_ind_metrics = _eval_split(ok_te, "locked_IND")
+    unseen_country_metrics = _eval_split(ok_unseen, "unseen_countries")
+    forward_time_metrics = _eval_split(ok_fwd, "forward_time_2025")
 
     coral_report = {}
+    ref_tr_var = float(np.var(y_now[ok_tr], ddof=1)) if ok_tr.sum() >= 2 else 0.0
     if ok_va.sum() >= 2:
         print(
             f"[CORAL:{g_name}] Thresholds: min_region_rows={CORAL_MIN_ROWS}, "
-            f"min_target_var={CORAL_MIN_VAR}, max_region_drop={CORAL_MAX_DROP}",
+            f"min_var_ratio={CORAL_MIN_VAR_RATIO} (ref_train_var={ref_tr_var:.4e}), max_region_drop={CORAL_MAX_DROP}",
             flush=True,
         )
         coral_zero = CORALDomainAdapter(
@@ -294,24 +307,26 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
         p_va_before = coral_zero.predict(X[ok_va])
         p_va_after = coral_on.predict(X[ok_va])
         audit_before = per_region_bias_audit(
-            y_now[ok_va], p_va_before, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_target_var=CORAL_MIN_VAR
+            y_now[ok_va], p_va_before, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_var_ratio=CORAL_MIN_VAR_RATIO, ref_target_var=ref_tr_var
         )
         audit_after = per_region_bias_audit(
-            y_now[ok_va], p_va_after, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_target_var=CORAL_MIN_VAR
+            y_now[ok_va], p_va_after, countries[ok_va], min_region_rows=CORAL_MIN_ROWS, min_var_ratio=CORAL_MIN_VAR_RATIO, ref_target_var=ref_tr_var
         )
         guard = negative_transfer_guard(
             audit_before,
             audit_after,
             max_allowed_region_drop=CORAL_MAX_DROP,
             min_region_rows=CORAL_MIN_ROWS,
-            min_target_var=CORAL_MIN_VAR,
+            min_var_ratio=CORAL_MIN_VAR_RATIO,
         )
         val_var = float(np.var(y_now[ok_va], ddof=1)) if ok_va.sum() >= 2 else 0.0
         coral_report = {
             "n_val": int(ok_va.sum()),
             "val_target_var": val_var,
-            "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 else float("nan"),
-            "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 else float("nan"),
+            "ref_train_target_var": ref_tr_var,
+            "val_var_ratio": float(val_var / ref_tr_var) if ref_tr_var > 1e-30 else 0.0,
+            "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 * max(ref_tr_var, 1e-30) else float("nan"),
+            "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 * max(ref_tr_var, 1e-30) else float("nan"),
             "val_guard": guard,
             "locked_ind_r2_before_coral": r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
             "locked_ind_r2_after_coral": r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
@@ -323,7 +338,9 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
 
     return g_name, {
         "device_used": f"cuda:{dev_id}" if torch.cuda.is_available() else "cpu",
-        "locked_ind_metrics": df_ind.to_dict(orient="records"),
+        "locked_ind_metrics": locked_ind_metrics,
+        "unseen_country_metrics": unseen_country_metrics,
+        "forward_time_metrics": forward_time_metrics,
         "brightness_jitter_before_rms": jit_before["max_rms_shift"],
         "brightness_jitter_after_rms": jit_after["max_rms_shift"],
         "perturbation_after_group_dro": pert.to_dict(orient="records"),
@@ -561,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[ERROR] No pre-extracted cache found (`subcells_5500m.npz` or `w_*.npz`); live COG downloads are disabled on GPU.", flush=True)
         return 1
 
-    # Strict Phase 0 splits: fixed pre-registered val & locked IND/TN countries across all 10/30/60 sizes (ZERO fallback)
+    # Strict Phase 0 splits: fixed pre-registered val, unseen-country, forward-time & locked IND/TN
     splits = build_split_assignments(
         countries=data["countries"],
         lat=data["lat"],
@@ -571,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         val_fold=1,
         locked_countries=FIXED_LOCKED_TEST_COUNTRIES,
         fixed_val_countries=FIXED_VAL_COUNTRIES,
+        fixed_unseen_test_countries=FIXED_UNSEEN_TEST_COUNTRIES,
         test_fold=0,
         buffer_km=250.0,
     )
@@ -582,10 +600,15 @@ def main(argv: list[str] | None = None) -> int:
         require_india=True,
         require_tamil_nadu=True,
         min_locked_test=1,
+        min_unseen_country_test=1,
+        min_forward_test=1,
         min_val=4,
         min_train=12,
     )
-    tr, va, te = splits["train"], splits["val"], splits["locked_test"]
+    tr, va = splits["train"], splits["val"]
+    te = splits["locked_test"]
+    te_unseen = splits["unseen_country_test"]
+    te_forward = splits["forward_test"]
 
     X, Y, days = data["X"], data["Y"], data["days"]
     fnames = data["feature_names"]
@@ -605,7 +628,9 @@ def main(argv: list[str] | None = None) -> int:
             "lat": data["lat"],
             "tr": tr,
             "va": va,
-            "te": te,
+            "te_locked": te,
+            "te_unseen": te_unseen,
+            "te_forward": te_forward,
         }
         for g_idx, g_name in enumerate(GASES)
     ]

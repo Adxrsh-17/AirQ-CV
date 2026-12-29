@@ -53,21 +53,24 @@ def test_coral_adapter_and_negative_transfer_guard():
     guard_reject = negative_transfer_guard(b_df, bad_df)
     assert guard_reject["adopt_coral"] is False
 
-    # Inconclusive checks: too few rows (<20) or too little variance (<1e-2) must block adoption
-    small_b = per_region_bias_audit(ys[:12], ys[:12] + 0.5, ["SAU"] * 12, min_region_rows=20, min_target_var=1e-2)
-    small_a = per_region_bias_audit(ys[:12], ys[:12] + 0.05, ["SAU"] * 12, min_region_rows=20, min_target_var=1e-2)
-    g_small = negative_transfer_guard(small_b, small_a, min_region_rows=20, min_target_var=1e-2)
+    # Inconclusive checks: too few rows (<20) or too little unit-independent variance (< 5% of ref_var)
+    ref_v = float(np.var(ys, ddof=1))
+    small_b = per_region_bias_audit(ys[:12], ys[:12] + 0.5, ["SAU"] * 12, min_region_rows=20, min_var_ratio=0.05, ref_target_var=ref_v)
+    small_a = per_region_bias_audit(ys[:12], ys[:12] + 0.05, ["SAU"] * 12, min_region_rows=20, min_var_ratio=0.05, ref_target_var=ref_v)
+    g_small = negative_transfer_guard(small_b, small_a, min_region_rows=20, min_var_ratio=0.05)
     assert g_small["inconclusive"] is True
     assert g_small["inconclusive_regions"] == ["SAU"]
     assert g_small["adopt_coral"] is False
 
+    # Verify unit-invariance: scaling targets by 1e-6 (mol/m2) or 1e6 produces identical var_ratio decisions
     flat_y = np.full(30, 1.0, dtype=np.float32) + rng.normal(0.0, 1e-4, size=30).astype(np.float32)
-    flat_b = per_region_bias_audit(flat_y, flat_y + 0.1, ["DEU"] * 30, min_region_rows=20, min_target_var=1e-2)
-    flat_a = per_region_bias_audit(flat_y, flat_y + 0.01, ["DEU"] * 30, min_region_rows=20, min_target_var=1e-2)
-    g_flat = negative_transfer_guard(flat_b, flat_a, min_region_rows=20, min_target_var=1e-2)
-    assert g_flat["inconclusive"] is True
-    assert g_flat["adopt_coral"] is False
-    assert "target_var" in g_flat["per_region"][0] and "r2_before" in g_flat["per_region"][0]
+    for scale in (1e-6, 1.0, 1e6):
+        flat_b = per_region_bias_audit(flat_y * scale, (flat_y + 0.1) * scale, ["DEU"] * 30, min_region_rows=20, min_var_ratio=0.05, ref_target_var=ref_v * (scale ** 2))
+        flat_a = per_region_bias_audit(flat_y * scale, (flat_y + 0.01) * scale, ["DEU"] * 30, min_region_rows=20, min_var_ratio=0.05, ref_target_var=ref_v * (scale ** 2))
+        g_flat = negative_transfer_guard(flat_b, flat_a, min_region_rows=20, min_var_ratio=0.05)
+        assert g_flat["inconclusive"] is True
+        assert g_flat["adopt_coral"] is False
+    assert "var_ratio" in g_flat["per_region"][0] and "r2_before" in g_flat["per_region"][0]
 
     # Exact parity check: lambda_coral=0.0 vs 0.5 same model/seed differs only in alignment
     m0 = CORALDomainAdapter(CORALConfig(epochs=10, batch_size=32, lambda_coral=0.0, seed=5)).fit(Xs, ys, Xt, FEATURE_NAMES_S2_AUX)

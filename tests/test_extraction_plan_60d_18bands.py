@@ -9,6 +9,7 @@ import numpy as np
 
 from phase0.splits import (
     FIXED_LOCKED_TEST_COUNTRIES,
+    FIXED_UNSEEN_TEST_COUNTRIES,
     FIXED_VAL_COUNTRIES,
     build_split_assignments,
     select_nested_curve_tiers,
@@ -69,11 +70,14 @@ def test_18band_cache_and_fixed_val_test_countries_across_all_three_sizes(tmp_pa
     for p in (dev_raw, ind_raw):
         p.mkdir()
 
-    # Non-IND dev tiles: USA & SAU in train, DEU & ZAF in fixed validation
+    # Non-IND dev tiles: USA & SAU in train (spanning 2020..2025 for forward_test),
+    # ITA & MAR in fixed validation, AUS & KOR in fixed unseen test countries
     _write_18band_tile(str(dev_raw / "w_TUSA01.npz"), "USA", 33.0, -83.8, n_dates=60)
     _write_18band_tile(str(dev_raw / "w_TSAU01.npz"), "SAU", 24.9, 47.0, n_dates=60)
-    _write_18band_tile(str(dev_raw / "w_TDEU01.npz"), "DEU", 51.8, 14.4, n_dates=60)
-    _write_18band_tile(str(dev_raw / "w_TZAF01.npz"), "ZAF", -23.6, 27.6, n_dates=60)
+    _write_18band_tile(str(dev_raw / "w_TITA01.npz"), "ITA", 41.9, 12.5, n_dates=60)
+    _write_18band_tile(str(dev_raw / "w_TMAR01.npz"), "MAR", 33.5, -7.6, n_dates=60)
+    _write_18band_tile(str(dev_raw / "w_TAUS01.npz"), "AUS", -33.8, 151.2, n_dates=60)
+    _write_18band_tile(str(dev_raw / "w_TKOR01.npz"), "KOR", 36.5, 127.5, n_dates=60)
     # Separately extracted locked IND/TN tile
     _write_18band_tile(str(ind_raw / "w_T44PLV.npz"), "IND", 11.57, 79.45, n_dates=60)
 
@@ -84,7 +88,7 @@ def test_18band_cache_and_fixed_val_test_countries_across_all_three_sizes(tmp_pa
     build_cache_bundle(str(dev_raw), str(dev_out), exclude_countries=("IND",))
     build_cache_bundle(str(ind_raw), str(ind_out), exclude_countries=())
 
-    val_sets, test_sets = [], []
+    val_sets, unseen_sets, locked_sets = [], [], []
     for k_dates in (10, 30, 60):
         data = load_decoupled_cache(
             str(tmp_path / f"work_{k_dates}"),
@@ -100,13 +104,23 @@ def test_18band_cache_and_fixed_val_test_countries_across_all_three_sizes(tmp_pa
             days=data["days"],
             locked_countries=FIXED_LOCKED_TEST_COUNTRIES,
             fixed_val_countries=FIXED_VAL_COUNTRIES,
+            fixed_unseen_test_countries=FIXED_UNSEEN_TEST_COUNTRIES,
         )
-        validate_strict_locked_splits(sp, data["countries"], data["lat"], data["lon"])
+        validate_strict_locked_splits(
+            sp,
+            data["countries"],
+            data["lat"],
+            data["lon"],
+            min_unseen_country_test=1,
+            min_forward_test=1,
+        )
         val_sets.append(set(data["countries"][sp["val"]].tolist()))
-        test_sets.append(set(data["countries"][sp["locked_test"]].tolist()))
+        unseen_sets.append(set(data["countries"][sp["unseen_country_test"]].tolist()))
+        locked_sets.append(set(data["countries"][sp["locked_test"]].tolist()))
 
-    assert val_sets[0] == val_sets[1] == val_sets[2] == {"DEU", "ZAF"}
-    assert test_sets[0] == test_sets[1] == test_sets[2] == {"IND"}
+    assert val_sets[0] == val_sets[1] == val_sets[2] == {"ITA", "MAR"}
+    assert unseen_sets[0] == unseen_sets[1] == unseen_sets[2] == {"AUS", "KOR"}
+    assert locked_sets[0] == locked_sets[1] == locked_sets[2] == {"IND"}
 
 
 def test_make_world_18band_60d_pilot_and_locked_ind_compile(tmp_path):

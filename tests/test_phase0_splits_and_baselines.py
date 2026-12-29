@@ -151,3 +151,11 @@ def test_validate_strict_locked_splits_raises_when_missing_ind_tn_or_val():
     sp3 = build_split_assignments(c_tn, lats_tn, lons_tn, days=days_empty_val, n_folds=5, val_fold=4)
     with pytest.raises(RuntimeError, match="Validation split"):
         validate_strict_locked_splits(sp3, c_tn, lats_tn, lons_tn)
+
+    # Restored gates: missing unseen-country test or missing forward time split must fail
+    sp_no_fwd = build_split_assignments(c_tn, lats_tn, lons_tn, days=days_empty_val, val_fold=1, fixed_unseen_test_countries=("ZAF",))
+    with pytest.raises(RuntimeError, match="Forward time split"):
+        validate_strict_locked_splits(sp_no_fwd, c_tn, lats_tn, lons_tn, min_unseen_country_test=1, min_forward_test=1)
+    sp_no_unseen = build_split_assignments(c_tn, lats_tn, lons_tn, days=days_empty_val, fixed_val_countries=("SAU",), fixed_unseen_test_countries=("GBR",))
+    with pytest.raises(RuntimeError, match="Unseen-country test split"):
+        validate_strict_locked_splits(sp_no_unseen, c_tn, lats_tn, lons_tn, min_unseen_country_test=1)
