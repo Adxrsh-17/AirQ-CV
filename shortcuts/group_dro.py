@@ -59,6 +59,13 @@ class GroupDROConfig:
     normalize_group_loss: bool = True  # scale losses by global train target variance
     brightness_jitter_std: float = 0.35  # mitigate brightness/albedo whac-a-mole (Steinmann §6.4)
     invariance_weight: float = 0.50  # counterfactual brightness invariance (Steinmann §6.2.10)
+    use_amp: bool = True
+    use_cosine_lr: bool = True
+    early_stopping: bool = True
+    eval_interval: int = 5
+    patience: int = 15
+    device_id: int | None = None
+    use_data_parallel: bool = False
     seed: int = 0
 
 
@@ -87,6 +94,8 @@ class GroupDROTrainer:
         feature_names: Sequence[str],
         group_ids: Sequence[int],
         sample_weights: Sequence[float] | None = None,
+        X_val: np.ndarray | None = None,
+        y_val: np.ndarray | None = None,
     ) -> "GroupDROTrainer":
         assert_no_crutch_features(feature_names)
         cfg = self.config
@@ -137,10 +146,26 @@ class GroupDROTrainer:
         global_var = float(max(np.var(y_tr), 1e-4)) if cfg.normalize_group_loss else 1.0
         g_vars = np.full(n_groups, global_var, dtype=np.float32)
 
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            dev_idx = 0 if cfg.device_id is None else int(cfg.device_id) % torch.cuda.device_count()
+            dev = torch.device(f"cuda:{dev_idx}")
+            torch.backends.cudnn.benchmark = True
+        else:
+            dev = torch.device("cpu")
         self._device = dev
-        self._model = SpectralBandNet(Z_tr.shape[1], self.spectral_cols_, cfg.hidden_dim, cfg.dropout).to(dev)
+        use_amp = bool(cfg.use_amp and dev.type == "cuda")
+        base_model = SpectralBandNet(Z_tr.shape[1], self.spectral_cols_, cfg.hidden_dim, cfg.dropout).to(dev)
+        if cfg.use_data_parallel and dev.type == "cuda" and torch.cuda.device_count() > 1:
+            self._model = nn.DataParallel(base_model)
+        else:
+            self._model = base_model
         opt = torch.optim.AdamW(self._model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        sched = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.05)
+            if cfg.use_cosine_lr
+            else None
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
         q = torch.full((n_groups,), 1.0 / n_groups, dtype=torch.float32, device=dev)
         ema_losses = torch.zeros(n_groups, dtype=torch.float32, device=dev)
@@ -155,19 +180,37 @@ class GroupDROTrainer:
             else None
         )
 
-        Xt = torch.from_numpy(Z_tr).to(dev)
-        yt = torch.from_numpy(y_tr).to(dev)
-        gt = torch.from_numpy(g_inv).to(dev)
-        wt = torch.from_numpy(w_tr).to(dev)
+        if dev.type == "cuda":
+            Xt = torch.from_numpy(Z_tr).pin_memory().to(dev, non_blocking=True)
+            yt = torch.from_numpy(y_tr).pin_memory().to(dev, non_blocking=True)
+            gt = torch.from_numpy(g_inv).pin_memory().to(dev, non_blocking=True)
+            wt = torch.from_numpy(w_tr).pin_memory().to(dev, non_blocking=True)
+        else:
+            Xt = torch.from_numpy(Z_tr).to(dev)
+            yt = torch.from_numpy(y_tr).to(dev)
+            gt = torch.from_numpy(g_inv).to(dev)
+            wt = torch.from_numpy(w_tr).to(dev)
+
+        Xv_t = yv_t = None
+        if X_val is not None and y_val is not None:
+            ok_v = np.isfinite(y_val) & np.isfinite(X_val).all(axis=1)
+            if ok_v.sum() >= 4:
+                Z_va = self._transform_inputs(X_val[ok_v], self._mu, self._sd)
+                Xv_t = torch.from_numpy(Z_va).to(dev)
+                yv_t = torch.from_numpy(np.asarray(y_val[ok_v], dtype=np.float32)).to(dev)
 
         n_samples = len(Z_tr)
         bs = min(cfg.batch_size, n_samples)
         self.history_ = []
+        best_val = float("inf")
+        best_state = None
+        stale_epochs = 0
 
         for ep in range(cfg.epochs):
             self._model.train()
             perm = rng.permutation(n_samples)
             ep_losses, ep_worst = [], []
+            stepped = False
 
             for start in range(0, n_samples, bs):
                 idx = perm[start : start + bs]
@@ -182,7 +225,12 @@ class GroupDROTrainer:
                 yb = yt[idx]
                 gb = gt[idx]
                 wb = wt[idx]
-                pred = self._model(xb)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    pred_raw = self._model(xb)
+                    pred_clean_raw = self._model(xb_clean) if (has_jit and cfg.invariance_weight > 0.0) else None
+
+                # Compute dispersion/group loss reductions strictly in fp32 for stability
+                pred = pred_raw.float()
                 sq_err = (pred - yb) ** 2
 
                 if cfg.mode == "erm":
@@ -221,16 +269,23 @@ class GroupDROTrainer:
                     loss = (q_act.detach() * grp_losses).sum()
                     worst = grp_losses[active].max() if active.any() else loss
 
-                if has_jit and cfg.invariance_weight > 0.0:
-                    pred_clean = self._model(xb_clean)
-                    loss = loss + cfg.invariance_weight * F.mse_loss(pred, pred_clean) / g_vars_t[0]
+                if pred_clean_raw is not None:
+                    loss = loss + cfg.invariance_weight * F.mse_loss(pred, pred_clean_raw.float()) / g_vars_t[0]
 
-                opt.zero_grad()
-                loss.backward()
+                opt.zero_grad(set_to_none=True)
+                prev_scale = scaler.get_scale() if use_amp else None
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(self._model.parameters(), 2.0)
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
+                if (not use_amp) or scaler.get_scale() >= prev_scale:
+                    stepped = True
                 ep_losses.append(float(loss.detach()))
                 ep_worst.append(float(worst.detach()))
+
+            if sched is not None and stepped:
+                sched.step()
 
             self.history_.append(
                 {
@@ -239,6 +294,23 @@ class GroupDROTrainer:
                     "worst_group_loss": float(np.max(ep_worst)),
                 }
             )
+
+            # Validation-only early stopping (every `eval_interval` epochs; NEVER use locked IND/TN)
+            if cfg.early_stopping and Xv_t is not None and ((ep + 1) % max(cfg.eval_interval, 1) == 0 or ep == cfg.epochs - 1):
+                self._model.eval()
+                with torch.no_grad():
+                    v_loss = float(F.mse_loss(self._model(Xv_t).float(), yv_t).item())
+                if v_loss < best_val - 1e-6:
+                    best_val = v_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in self._model.state_dict().items()}
+                    stale_epochs = 0
+                else:
+                    stale_epochs += cfg.eval_interval
+                    if stale_epochs >= cfg.patience:
+                        break
+
+        if best_state is not None:
+            self._model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
         self.final_group_weights_ = q.detach().cpu().numpy()
         return self
 

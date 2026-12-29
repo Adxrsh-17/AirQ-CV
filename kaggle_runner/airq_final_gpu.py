@@ -4,18 +4,23 @@ import os
 import subprocess
 import sys
 
-BRANCH = "main"
+BRANCH = os.environ.get("AIRQ_BRANCH", "feat/kaggle-decoupled-t4x2-pipeline")
 REPO_URL = "https://github.com/Adxrsh-17/AirQ-CV.git"
 WORKDIR = "/tmp/AirQ-CV"
 
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyyaml", "rasterio", "pyproj", "lightgbm", "scikit-learn"])
 
 if os.path.isdir(WORKDIR):
-    subprocess.check_call(["git", "-C", WORKDIR, "fetch", "origin", BRANCH])
+    subprocess.check_call(["git", "-C", WORKDIR, "fetch", "origin", "--prune"])
+else:
+    subprocess.check_call(["git", "clone", REPO_URL, WORKDIR])
+
+try:
     subprocess.check_call(["git", "-C", WORKDIR, "checkout", BRANCH])
     subprocess.check_call(["git", "-C", WORKDIR, "reset", "--hard", f"origin/{BRANCH}"])
-else:
-    subprocess.check_call(["git", "clone", "-b", BRANCH, REPO_URL, WORKDIR])
+except subprocess.CalledProcessError:
+    subprocess.check_call(["git", "-C", WORKDIR, "checkout", "main"])
+    subprocess.check_call(["git", "-C", WORKDIR, "reset", "--hard", "origin/main"])
 
 os.chdir(WORKDIR)
 env = os.environ.copy()

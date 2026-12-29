@@ -233,6 +233,26 @@ class PlantHead(nn.Module):
         return self.net(x).squeeze(-1)
 
 
+class PlantPatchCNN(nn.Module):
+    """Compact spatial encoder for 343 m (16x16) multi-band S2 plant patches."""
+
+    def __init__(self, in_channels: int = 15, hidden: int = 32):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, hidden, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden),
+            nn.GELU(),
+            nn.Conv2d(hidden, hidden, kernel_size=3, padding=1),
+            nn.BatchNorm2d(hidden),
+            nn.GELU(),
+        )
+        self.head = nn.Linear(hidden, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv(x).mean(dim=(-2, -1))
+        return self.head(h).squeeze(-1)
+
+
 def retrain_with_hard_examples(
     model: nn.Module,
     X_base: np.ndarray,
@@ -243,6 +263,11 @@ def retrain_with_hard_examples(
     epochs: int = 40,
     hard_neg_weight: float = 3.0,
     hard_pos_weight: float = 3.0,
+    batch_size: int = 512,
+    use_amp: bool = True,
+    use_cosine_lr: bool = True,
+    device_id: int | None = None,
+    restore_device: bool = True,
     seed: int = 0,
 ) -> nn.Module:
     """
@@ -251,6 +276,8 @@ def retrain_with_hard_examples(
       - Balanced hard-negative + hard-positive mixture at lower fine-tuning learning rate.
     """
     torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    orig_dev = next(model.parameters()).device
     xs = [np.asarray(X_base, dtype=np.float32)]
     ys = [np.asarray(y_base, dtype=np.float32)]
     ws = [np.ones(len(X_base), dtype=np.float32)]
@@ -265,17 +292,60 @@ def retrain_with_hard_examples(
         ys.append(np.ones(len(X_hard_pos), dtype=np.float32))
         ws.append(np.full(len(X_hard_pos), float(hard_pos_weight), dtype=np.float32))
 
-    X_all = torch.from_numpy(np.vstack(xs))
-    y_all = torch.from_numpy(np.concatenate(ys))
-    w_all = torch.from_numpy(np.concatenate(ws))
+    if torch.cuda.is_available():
+        dev_idx = 0 if device_id is None else int(device_id) % torch.cuda.device_count()
+        dev = torch.device(f"cuda:{dev_idx}")
+        torch.backends.cudnn.benchmark = True
+    else:
+        dev = torch.device("cpu")
+    model.to(dev)
+    amp_on = bool(use_amp and dev.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_on)
+
+    X_all = torch.from_numpy(np.concatenate(xs, axis=0)).pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else torch.from_numpy(np.concatenate(xs, axis=0)).to(dev)
+    y_all = torch.from_numpy(np.concatenate(ys)).pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else torch.from_numpy(np.concatenate(ys)).to(dev)
+    w_all = torch.from_numpy(np.concatenate(ws)).pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else torch.from_numpy(np.concatenate(ws)).to(dev)
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
+    sched = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
+        if use_cosine_lr
+        else None
+    )
+    n_s = len(X_all)
+    bs = min(max(batch_size, 32), n_s)
     model.train()
     for _ in range(epochs):
-        logits = model(X_all)
-        loss = (F.binary_cross_entropy_with_logits(logits, y_all, reduction="none") * w_all).mean()
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
+        perm = rng.permutation(n_s)
+        stepped = False
+        for start in range(0, n_s, bs):
+            idx = perm[start : start + bs]
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_on):
+                logits = model(X_all[idx])
+            loss = (F.binary_cross_entropy_with_logits(logits.float(), y_all[idx], reduction="none") * w_all[idx]).mean()
+            opt.zero_grad(set_to_none=True)
+            prev_scale = scaler.get_scale() if amp_on else None
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            if (not amp_on) or scaler.get_scale() >= prev_scale:
+                stepped = True
+        if sched is not None and stepped:
+            sched.step()
     model.eval()
+    if restore_device and next(model.parameters()).device != orig_dev:
+        model.to(orig_dev)
     return model
+
+
+def predict_plant_scores(model: nn.Module, X: np.ndarray, batch_size: int = 2048) -> np.ndarray:
+    """Device-safe batched probability prediction for `PlantHead` or `PlantPatchCNN`."""
+    dev = next(model.parameters()).device
+    model.eval()
+    X_arr = np.asarray(X, dtype=np.float32)
+    probs = []
+    with torch.no_grad():
+        for s in range(0, len(X_arr), batch_size):
+            xb = torch.from_numpy(X_arr[s : s + batch_size]).to(dev, non_blocking=(dev.type == "cuda"))
+            probs.append(torch.sigmoid(model(xb).float()).cpu().numpy())
+    return np.concatenate(probs).astype(np.float32) if probs else np.empty((0,), dtype=np.float32)
