@@ -208,8 +208,14 @@ def per_region_bias_audit(
     y_pred: np.ndarray,
     regions: Sequence[str],
     y_season: np.ndarray | None = None,
+    min_region_rows: int = 20,
+    min_target_var: float = 1e-2,
 ) -> pd.DataFrame:
-    """Kshirsagar et al. §4.2 geographic bias breakdown across regions/climates."""
+    """
+    Kshirsagar et al. §4.2 geographic bias breakdown across regions/climates.
+    Logs sample count `n`, sample target variance `target_var`, `R2`, and marks regions
+    below `min_region_rows` or `min_target_var` as `inconclusive=True`.
+    """
     yt = np.asarray(y_true, dtype=np.float64)
     yp = np.asarray(y_pred, dtype=np.float64)
     regs = np.asarray(regions, dtype=str)
@@ -217,16 +223,22 @@ def per_region_bias_audit(
     for reg in sorted(np.unique(regs)):
         mk = regs == reg
         ok = mk & np.isfinite(yt) & np.isfinite(yp)
-        if ok.sum() < 3:
+        n = int(ok.sum())
+        if n == 0:
             continue
+        t_var = float(np.var(yt[ok], ddof=1)) if n >= 2 else 0.0
+        r2_val = r2_score(yt[ok], yp[ok]) if (n >= 2 and t_var > 1e-12) else float("nan")
+        inconclusive = bool((n < int(min_region_rows)) or (t_var < float(min_target_var)))
         rows.append(
             {
                 "region": str(reg),
-                "n": int(ok.sum()),
-                "R2": r2_score(yt[ok], yp[ok]),
+                "n": n,
+                "target_var": t_var,
+                "R2": r2_val,
                 "RMSE": float(np.sqrt(np.mean((yt[ok] - yp[ok]) ** 2))),
                 "mean_bias": float(np.mean(yp[ok] - yt[ok])),
                 "skill_vs_season": mse_skill(yt[ok], yp[ok], y_season[ok]) if y_season is not None else float("nan"),
+                "inconclusive": inconclusive,
             }
         )
     return pd.DataFrame(rows)
@@ -236,20 +248,72 @@ def negative_transfer_guard(
     audit_before: pd.DataFrame,
     audit_after: pd.DataFrame,
     max_allowed_region_drop: float = 0.03,
-) -> dict[str, float | bool]:
+    min_region_rows: int = 20,
+    min_target_var: float = 1e-2,
+) -> dict:
     """
-    Guard against Kshirsagar et al. §4.3 negative transfer (e.g. Texas -19.6% under moderate shift).
-    Accepts CORAL only if validation mean R2 improves and no region degrades beyond tolerance.
+    Guard against Kshirsagar et al. §4.3 negative transfer and small-sample variance distortion.
+    Accepts CORAL only when every region meets `min_region_rows` & `min_target_var`,
+    mean R2 improves, and worst-region R2 drop stays within `max_allowed_region_drop`.
     """
+    thresholds = {
+        "min_region_rows": int(min_region_rows),
+        "min_target_var": float(min_target_var),
+        "max_allowed_region_drop": float(max_allowed_region_drop),
+    }
     merged = audit_before.merge(audit_after, on="region", suffixes=("_before", "_after"))
     if merged.empty:
-        return {"mean_delta_r2": 0.0, "worst_region_delta_r2": 0.0, "adopt_coral": False}
-    deltas = merged["R2_after"] - merged["R2_before"]
-    mean_d = float(deltas.mean())
-    worst_d = float(deltas.min())
-    adopt = bool(mean_d > 0.0 and worst_d >= -abs(float(max_allowed_region_drop)))
+        return {
+            "mean_delta_r2": 0.0,
+            "worst_region_delta_r2": 0.0,
+            "inconclusive": True,
+            "inconclusive_regions": [],
+            "adopt_coral": False,
+            "thresholds": thresholds,
+            "per_region": [],
+        }
+
+    per_region = []
+    inc_regions = []
+    for row in merged.itertuples():
+        n_reg = int(getattr(row, "n_before"))
+        t_var = float(getattr(row, "target_var_before", 0.0))
+        r2_b = float(row.R2_before)
+        r2_a = float(row.R2_after)
+        dr2 = float(r2_a - r2_b) if (np.isfinite(r2_b) and np.isfinite(r2_a)) else float("nan")
+        inc = bool((n_reg < int(min_region_rows)) or (t_var < float(min_target_var)) or (not np.isfinite(dr2)))
+        if inc:
+            inc_regions.append(str(row.region))
+        per_region.append(
+            {
+                "region": str(row.region),
+                "n": n_reg,
+                "target_var": t_var,
+                "r2_before": r2_b,
+                "r2_after": r2_a,
+                "delta_r2": dr2,
+                "inconclusive": inc,
+            }
+        )
+
+    deltas = np.asarray([r["delta_r2"] for r in per_region], dtype=np.float64)
+    any_inconclusive = bool(len(inc_regions) > 0 or not np.all(np.isfinite(deltas)))
+    finite_d = deltas[np.isfinite(deltas)]
+    mean_d = float(np.mean(finite_d)) if len(finite_d) else float("nan")
+    worst_d = float(np.min(finite_d)) if len(finite_d) else float("nan")
+    adopt = bool(
+        (not any_inconclusive)
+        and np.isfinite(mean_d)
+        and np.isfinite(worst_d)
+        and mean_d > 0.0
+        and worst_d >= -abs(float(max_allowed_region_drop))
+    )
     return {
         "mean_delta_r2": mean_d,
         "worst_region_delta_r2": worst_d,
+        "inconclusive": any_inconclusive,
+        "inconclusive_regions": inc_regions,
         "adopt_coral": adopt,
+        "thresholds": thresholds,
+        "per_region": per_region,
     }

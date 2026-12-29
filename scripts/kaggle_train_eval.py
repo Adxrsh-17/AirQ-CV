@@ -388,19 +388,57 @@ def main() -> int:
             seed=0,
         )
 
-        # Branch 5: Deep CORAL using unlabeled validation region ONLY (never locked IND!)
+        # Branch 5: Controlled Deep CORAL comparison (lambda_coral=0.0 vs 0.5, identical CORALDomainAdapter/seed/settings)
+        # Stated pre-run thresholds for adoption guard: min_region_rows=20, min_target_var=1e-2, max_allowed_region_drop=0.03
+        CORAL_MIN_ROWS = 20
+        CORAL_MIN_VAR = 1e-2
+        CORAL_MAX_DROP = 0.03
         ok_va = va & np.isfinite(y_now)
         coral_report = {}
-        if ok_va.sum() >= 6:
-            coral_m = CORALDomainAdapter(CORALConfig(epochs=80, lambda_coral=0.5, seed=0)).fit(
+        if ok_va.sum() >= 2:
+            print(
+                f"[CORAL:{g_name}] Thresholds: min_region_rows={CORAL_MIN_ROWS}, "
+                f"min_target_var={CORAL_MIN_VAR}, max_region_drop={CORAL_MAX_DROP}",
+                flush=True,
+            )
+            coral_zero = CORALDomainAdapter(CORALConfig(epochs=80, lambda_coral=0.0, seed=0)).fit(
                 X[ok_tr], y_now[ok_tr], X[va], fnames
             )
-            audit_before = per_region_bias_audit(y_now[ok_va], dro_m.predict(X[ok_va]), data["countries"][ok_va])
-            audit_after = per_region_bias_audit(y_now[ok_va], coral_m.predict(X[ok_va]), data["countries"][ok_va])
-            guard = negative_transfer_guard(audit_before, audit_after)
+            coral_on = CORALDomainAdapter(CORALConfig(epochs=80, lambda_coral=0.5, seed=0)).fit(
+                X[ok_tr], y_now[ok_tr], X[va], fnames
+            )
+            p_va_before = coral_zero.predict(X[ok_va])
+            p_va_after = coral_on.predict(X[ok_va])
+            audit_before = per_region_bias_audit(
+                y_now[ok_va],
+                p_va_before,
+                data["countries"][ok_va],
+                min_region_rows=CORAL_MIN_ROWS,
+                min_target_var=CORAL_MIN_VAR,
+            )
+            audit_after = per_region_bias_audit(
+                y_now[ok_va],
+                p_va_after,
+                data["countries"][ok_va],
+                min_region_rows=CORAL_MIN_ROWS,
+                min_target_var=CORAL_MIN_VAR,
+            )
+            guard = negative_transfer_guard(
+                audit_before,
+                audit_after,
+                max_allowed_region_drop=CORAL_MAX_DROP,
+                min_region_rows=CORAL_MIN_ROWS,
+                min_target_var=CORAL_MIN_VAR,
+            )
+            val_var = float(np.var(y_now[ok_va], ddof=1)) if ok_va.sum() >= 2 else 0.0
             coral_report = {
+                "n_val": int(ok_va.sum()),
+                "val_target_var": val_var,
+                "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 else float("nan"),
+                "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 else float("nan"),
                 "val_guard": guard,
-                "locked_ind_coral_r2": r2_score(y_now[ok_te], coral_m.predict(X[ok_te])),
+                "locked_ind_r2_before_coral": r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
+                "locked_ind_r2_after_coral": r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
             }
 
         pert = run_perturbation_suite(dro_m.predict, X[ok_te], y_now[ok_te], fnames, data["tile_ids"][ok_te], days[ok_te])
