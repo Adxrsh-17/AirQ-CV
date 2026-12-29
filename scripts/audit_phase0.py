@@ -91,7 +91,12 @@ def audit_band_lineage(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "world_extract_py": {
             "inherits_s2_bands13_helpers": "world_extract.py" in world_txt,
             "wb_channels": 15 if 'WB = list(L2) + ["T1", "T9", "T10"]' in world_txt else 0,
-            "l1c_bands_in_wb": ["T1 (L1C B01)", "T9 (L1C B09)", "T10 (L1C B10)"] if '((12, "B01"), (13, "B09"), (14, "B10"))' in world_txt else [],
+            "wb18_channels": 18 if "L1_BANDS_ALL" in world_txt and "WB18" in world_txt else 0,
+            "l1c_bands_in_wb": (
+                ["T1 (L1C B01)", "T9 (L1C B09)", "T10 (L1C B10)", "T2 (L1C B02)", "T3 (L1C B03)", "T4 (L1C B04)"]
+                if "L1_BANDS_ALL" in world_txt
+                else (["T1 (L1C B01)", "T9 (L1C B09)", "T10 (L1C B10)"] if '((12, "B01"), (13, "B09"), (14, "B10"))' in world_txt else [])
+            ),
             "l2a_bands_count": 12,
         },
         "spectral_net_py": {

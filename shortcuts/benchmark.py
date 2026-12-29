@@ -47,6 +47,30 @@ FEATURE_NAMES_S2_AUX = (
     "sun_elev",
 )
 
+FEATURE_NAMES_S2_18_AUX = (
+    "B1",
+    "B2",
+    "B3",
+    "B4",
+    "B5",
+    "B6",
+    "B7",
+    "B8",
+    "B8A",
+    "B9",
+    "B11",
+    "B12",
+    "T1",
+    "T9",
+    "T10",
+    "T2",
+    "T3",
+    "T4",
+    "sin_doy",
+    "cos_doy",
+    "sun_elev",
+)
+
 
 def make_spurious_airq_benchmark(seed: int = 0) -> dict[str, Any]:
     """

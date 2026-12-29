@@ -8,11 +8,11 @@ from phase0.splits import assert_no_crutch_features
 
 # Canonical band groups matching configs/spectral_contract.yaml and SpectralNet.
 BAND_GROUPS: dict[str, tuple[str, ...]] = {
-    "blue": ("B1", "B2", "T1"),
-    "red_edge_vnir": ("B3", "B4", "B5", "B6", "B7", "B8", "B8A"),
+    "blue": ("B1", "B2", "T1", "T2"),
+    "red_edge_vnir": ("B3", "B4", "B5", "B6", "B7", "B8", "B8A", "T3", "T4"),
     "swir": ("B11", "B12"),
     "vapor_cirrus": ("B9", "T9", "T10"),
-    "season_aux": ("sin_doy", "cos_doy", "sun_elev", "doy_sin", "doy_cos"),
+    "season_aux": ("sin_doy", "cos_doy", "sun_elev", "sun_el", "doy_sin", "doy_cos"),
 }
 
 

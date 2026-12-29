@@ -54,7 +54,13 @@ from phase0.baselines import (
     SeasonOnlyBaseline,
 )
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
-from phase0.splits import build_split_assignments, validate_strict_locked_splits
+from phase0.splits import (
+    FIXED_LOCKED_TEST_COUNTRIES,
+    FIXED_VAL_COUNTRIES,
+    build_split_assignments,
+    select_nested_curve_tiers,
+    validate_strict_locked_splits,
+)
 from plumes import NO2_BLUE_SIGNATURE, evaluate_plume_controls, no_wind_reference_contrast
 from scripts.extract_subcell_cache import build_cache_bundle
 from shortcuts import (
@@ -92,13 +98,23 @@ def inspect_kaggle_inputs(extra_dirs: tuple[str, ...] = ()) -> dict:
     return info
 
 
-def load_decoupled_cache(out_dir: str, extra_dirs: tuple[str, ...] = ()) -> dict | None:
-    """Load pre-extracted sub-cell `.npz` caches without any live remote COG downloads."""
-    info = inspect_kaggle_inputs(extra_dirs=extra_dirs)
-    sub_npz = info["subcell_caches"][0] if info["subcell_caches"] else None
+def load_decoupled_cache(
+    out_dir: str,
+    extra_dirs: tuple[str, ...] = (),
+    locked_dirs: tuple[str, ...] = (),
+    curve_dates: int | None = None,
+) -> dict | None:
+    """
+    Load pre-extracted sub-cell `.npz` caches without any live remote COG downloads.
+    Supports merging a non-IND dev/val cache (`extra_dirs` / `/kaggle/input`) with a separately
+    extracted locked India/TN evaluation cache (`locked_dirs`), and filtering nested
+    `10 / 30 / 60`-date subsets via `curve_tier <= curve_dates` before training.
+    """
+    info = inspect_kaggle_inputs(extra_dirs=extra_dirs + locked_dirs)
+    sub_npz_list = list(info["subcell_caches"])
     plume_npz = info["plume_caches"][0] if info["plume_caches"] else None
 
-    if sub_npz is None:
+    if not sub_npz_list:
         raw_files: list[str] = []
         for root in info["search_roots"]:
             raw_files.extend(glob.glob(os.path.join(root, "**", "w_*.npz"), recursive=True))
@@ -111,23 +127,48 @@ def load_decoupled_cache(out_dir: str, extra_dirs: tuple[str, ...] = ()) -> dict
                 if not os.path.exists(dst):
                     os.symlink(rf, dst)
             build_cache_bundle(local_raw, local_cache, exclude_countries=(), min_valid_frac=0.30)
-            sub_npz = os.path.join(local_cache, "subcells_5500m.npz")
-            plume_npz = os.path.join(local_cache, "plume_tiles_343m.npz")
+            p_sub = os.path.join(local_cache, "subcells_5500m.npz")
+            if os.path.isfile(p_sub):
+                sub_npz_list = [p_sub]
+            p_plume = os.path.join(local_cache, "plume_tiles_343m.npz")
+            if os.path.isfile(p_plume):
+                plume_npz = p_plume
 
-    if sub_npz is None or not os.path.isfile(sub_npz):
+    if not sub_npz_list:
         return None
 
-    z = np.load(sub_npz, allow_pickle=False)
+    loaded = [np.load(p, allow_pickle=False) for p in sub_npz_list]
+    X = np.concatenate([z["X"].astype(np.float32) for z in loaded], axis=0)
+    Y = np.concatenate([z["Y"].astype(np.float32) for z in loaded], axis=0)
+    countries = np.concatenate([np.asarray([str(c) for c in z["countries"]], dtype=str) for z in loaded], axis=0)
+    tile_ids = np.concatenate([np.asarray([str(t) for t in z["tile_ids"]], dtype=str) for z in loaded], axis=0)
+    lat = np.concatenate([z["lat"].astype(np.float64) for z in loaded], axis=0)
+    lon = np.concatenate([z["lon"].astype(np.float64) for z in loaded], axis=0)
+    days = np.concatenate([z["days"].astype(np.int64) for z in loaded], axis=0)
+    tiers = np.concatenate(
+        [
+            z["curve_tier"].astype(np.int16) if "curve_tier" in z else select_nested_curve_tiers(z["days"])
+            for z in loaded
+        ],
+        axis=0,
+    )
+    fnames = [str(f) for f in loaded[0]["feature_names"]] if "feature_names" in loaded[0] else list(FEATURE_NAMES_S2_AUX)
+
+    if curve_dates is not None:
+        keep = tiers <= int(curve_dates)
+        X, Y, countries, tile_ids = X[keep], Y[keep], countries[keep], tile_ids[keep]
+        lat, lon, days, tiers = lat[keep], lon[keep], days[keep], tiers[keep]
+
     return {
-        "X": z["X"].astype(np.float32),
-        "Y": z["Y"].astype(np.float32),
-        "feature_names": [str(f) for f in z["feature_names"]] if "feature_names" in z else list(FEATURE_NAMES_S2_AUX),
-        "countries": np.asarray([str(c) for c in z["countries"]], dtype=str),
-        "tile_ids": np.asarray([str(t) for t in z["tile_ids"]], dtype=str),
-        "lat": z["lat"].astype(np.float64),
-        "lon": z["lon"].astype(np.float64),
-        "days": z["days"].astype(np.int64),
-        "scene_rank": z["scene_rank"].astype(np.int16) if "scene_rank" in z else None,
+        "X": X,
+        "Y": Y,
+        "feature_names": fnames,
+        "countries": countries,
+        "tile_ids": tile_ids,
+        "lat": lat,
+        "lon": lon,
+        "days": days,
+        "curve_tier": tiers,
         "plume_npz": plume_npz if (plume_npz and os.path.isfile(plume_npz)) else None,
         "inputs_info": info,
     }
@@ -391,10 +432,9 @@ def run_plumes_on_cache(plume_npz_path: str | None) -> dict:
     pt_name = plant_tiles[0]
     pt_X = z[f"{pt_name}__X"]
     pt_P = z[f"{pt_name}__P"]
-    # When L1C B02-B04 (indices 13..15 in 18-band schema) exist, prefer homogeneous L1C plume bands;
-    # otherwise fall back cleanly to 15-band schema for backwards compatibility.
+    # In 18-band WB18 schema: 12=T1(B01), 15=T2(B02), 16=T3(B03), 17=T4(B04)
     has_l1c_vis = pt_X.shape[1] >= 18
-    vis_idxs = [12, 13, 14, 15] if has_l1c_vis else [12, 1, 2, 3]
+    vis_idxs = [12, 15, 16, 17] if has_l1c_vis else [12, 1, 2, 3]
     idxs = vis_idxs + [8, 10, 11]
     X_raw = np.maximum(pt_X[:, idxs].astype(np.float32) / 10000.0, 1e-4)
     contrast = no_wind_reference_contrast(np.log(X_raw), target_idx=0, surface_band_indices=(4, 5, 6), n_ref=3)
@@ -497,6 +537,8 @@ def run_cqr_worker(payload: dict) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Decoupled Kaggle T4x2 GPU runner (pure speedups; strict locked splits).")
     ap.add_argument("--cache-dir", action="append", default=[])
+    ap.add_argument("--locked-cache", action="append", default=[], help="Separate frozen IND/TN test cache directory.")
+    ap.add_argument("--curve-dates", type=int, choices=[10, 30, 60], default=None, help="Filter nested learning-curve tier (10, 30, or 60 dates).")
     ap.add_argument("--ablate-methods", action="store_true", help="Run isolated per-method before/after ablations.")
     args = ap.parse_args(argv)
 
@@ -509,12 +551,17 @@ def main(argv: list[str] | None = None) -> int:
     for gi in range(n_gpus):
         print(f"[GPU] cuda:{gi} -> {torch.cuda.get_device_name(gi)}", flush=True)
 
-    data = load_decoupled_cache(out_dir=out_dir, extra_dirs=tuple(args.cache_dir))
+    data = load_decoupled_cache(
+        out_dir=out_dir,
+        extra_dirs=tuple(args.cache_dir),
+        locked_dirs=tuple(args.locked_cache),
+        curve_dates=args.curve_dates,
+    )
     if data is None:
         print("[ERROR] No pre-extracted cache found (`subcells_5500m.npz` or `w_*.npz`); live COG downloads are disabled on GPU.", flush=True)
         return 1
 
-    # Strict Phase 0 locked IND/TN & validation checks (ZERO fallback)
+    # Strict Phase 0 splits: fixed pre-registered val & locked IND/TN countries across all 10/30/60 sizes (ZERO fallback)
     splits = build_split_assignments(
         countries=data["countries"],
         lat=data["lat"],
@@ -522,7 +569,8 @@ def main(argv: list[str] | None = None) -> int:
         days=data["days"],
         n_folds=4,
         val_fold=1,
-        locked_countries=("IND",),
+        locked_countries=FIXED_LOCKED_TEST_COUNTRIES,
+        fixed_val_countries=FIXED_VAL_COUNTRIES,
         test_fold=0,
         buffer_km=250.0,
     )

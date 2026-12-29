@@ -13,7 +13,8 @@ from typing import Sequence
 import numpy as np
 
 from phase0.baselines import season_basis
-from shortcuts.benchmark import FEATURE_NAMES_S2_AUX
+from phase0.splits import select_nested_curve_tiers
+from shortcuts.benchmark import FEATURE_NAMES_S2_18_AUX, FEATURE_NAMES_S2_AUX
 
 S5P_SCALE = np.array([1e6, 1e6, 1e3], dtype=np.float64)
 
@@ -66,13 +67,19 @@ def extract_subcells_from_tile_npz(
     X_sub = np.column_stack([spec_vals, sb[t_idx], sun[t_idx, None]]).astype(np.float32)
     Y_sub = Y_raw[t_idx, :, :, r_idx, c_idx].astype(np.float32)
     scene_rank = np.asarray(z["scene_rank"], dtype=np.int16)[t_idx] if "scene_rank" in z else t_idx.astype(np.int16)
+    if "curve_tier" in z:
+        curve_tier = np.asarray(z["curve_tier"], dtype=np.int16)[t_idx]
+    else:
+        curve_tier = select_nested_curve_tiers(days)[t_idx]
 
     if band_names is not None:
-        feat_names = list(band_names) + ["sin_doy", "cos_doy", "sun_el"]
+        feat_names = list(band_names) + ["sin_doy", "cos_doy", "sun_elev"]
     elif n_bands == 15:
         feat_names = list(FEATURE_NAMES_S2_AUX)
+    elif n_bands == 18:
+        feat_names = list(FEATURE_NAMES_S2_18_AUX)
     else:
-        feat_names = [str(b) for b in z["bands"]] + ["sin_doy", "cos_doy", "sun_el"] if "bands" in z else []
+        feat_names = [str(b) for b in z["bands"]] + ["sin_doy", "cos_doy", "sun_elev"] if "bands" in z else []
 
     return {
         "X": X_sub,
@@ -83,6 +90,7 @@ def extract_subcells_from_tile_npz(
         "lon": np.full(len(t_idx), float(z["lon"]), dtype=np.float64),
         "days": days[t_idx],
         "scene_rank": scene_rank,
+        "curve_tier": curve_tier,
         "cell_r": r_idx.astype(np.int16),
         "cell_c": c_idx.astype(np.int16),
         "eval_plant_mw": P_grid[r_idx, c_idx].astype(np.float32),

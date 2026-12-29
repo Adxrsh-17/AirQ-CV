@@ -3,7 +3,10 @@
 Labels: the same day, and 5-day means centred 5, 15, 30, 60 and 120 days LATER. Thermal power plants (WRI list) per cell, as a label only.
 Country is stored to leave whole countries out in the test; it is never a model input."""
 LEADS = [0, 5, 15, 30, 60, 120]; WG = dict(NO2=("NO2___", "nitrogendioxide_tropospheric_column", .7), SO2=("SO2___", "sulfurdioxide_total_vertical_column", .5), CO=("CO____", "carbonmonoxide_total_column", .5)); PX_, NC = 320, 20
-WB = list(L2) + ["T1", "T9", "T10"]; TN_PTS = [(11.57, 79.45), (11.77, 77.81), (8.77, 78.14), (13.24, 80.3), (13.0, 79.6), (11.0, 77.0), (9.9, 78.1), (10.8, 78.7), (12.5, 78.2), (12.95, 77.6), (9.6, 77.2), (10.4, 79.3), (12.2, 79.2), (8.7, 77.5), (11.3, 76.6), (12.3, 76.7)]
+WB = list(L2) + ["T1", "T9", "T10"]
+L1_BANDS_ALL = (("T1", "B01"), ("T9", "B09"), ("T10", "B10"), ("T2", "B02"), ("T3", "B03"), ("T4", "B04"))
+WB18 = list(L2) + [k for k, _ in L1_BANDS_ALL]
+TN_PTS = [(11.57, 79.45), (11.77, 77.81), (8.77, 78.14), (13.24, 80.3), (13.0, 79.6), (11.0, 77.0), (9.9, 78.1), (10.8, 78.7), (12.5, 78.2), (12.95, 77.6), (9.6, 77.2), (10.4, 79.3), (12.2, 79.2), (8.7, 77.5), (11.3, 76.6), (12.3, 76.7)]
 
 def places(seed=0):
     import pandas as pd, io
@@ -35,7 +38,11 @@ def pick_scenes(lat, lon, nmax, seed, nodata=15):
     tile = min(T, key=lambda t: (len({x[0] for x in T[t]}) < nmax, np.hypot(ce[t]["lat"] - lat, (ce[t]["lon"] - lon) * np.cos(np.radians(lat))) if ce[t] else 9)); D = {}
     for x in sorted(T[tile]): D[x[0]] = x[3]
     g = np.random.default_rng(seed); d = sorted(D, key=lambda s: (int(s[5:7]), g.random())); d = [d[i] for i in np.unique(np.linspace(0, len(d) - 1, min(nmax, len(d))).astype(int))]
-    items = json.loads(get(ES, {"collections": ["sentinel-2-l2a"], "ids": [D[x] for x in d], "limit": 60}))["features"]; R = []
+    items = []
+    id_list = [D[x] for x in d]
+    for s0 in range(0, len(id_list), 50):
+        items += json.loads(get(ES, {"collections": ["sentinel-2-l2a"], "ids": id_list[s0:s0 + 50], "limit": 50}))["features"]
+    R = []
     for f in items:
         p = f["properties"]
         if all(v in f["assets"] for v in L2.values()): R.append(dict(tile=tile, day=p["datetime"][:10].replace("-", ""), href={**{b: f["assets"][a]["href"] for b, a in L2.items()}, "SCL": f["assets"]["scl"]["href"]}, offset=bool(p.get("earthsearch:boa_offset_applied")), base=float(p.get("s2:processing_baseline", 0) or 0), sun=p.get("view:sun_elevation")))
@@ -89,21 +96,41 @@ def modis_tile(day, lat, lon, dst80, crs):
             k = np.isfinite(z); S[i][k] += z[k]; C[i][k] += 1
     return np.where(C > 0, S / np.maximum(C, 1), np.nan).astype(np.float16)
 
-def world_scene(it, l1):
+def _nested_curve_tiers(day_ints):
+    n = len(day_ints)
+    out = np.full(n, 60, dtype=np.int16)
+    if n == 0:
+        return out
+    order = np.argsort(day_ints)
+    k10 = set(np.unique(np.linspace(0, n - 1, min(n, 10)).astype(int)).tolist())
+    rem = [i for i in range(n) if i not in k10]
+    need30 = max(0, min(n, 30) - len(k10))
+    pick30 = {rem[j] for j in np.unique(np.linspace(0, len(rem) - 1, min(len(rem), need30)).astype(int))} if (rem and need30 > 0) else set()
+    for pos, orig in enumerate(order):
+        out[orig] = 10 if pos in k10 else (30 if pos in pick30 else 60)
+    return out
+
+def world_scene(it, l1, use_18_bands=True):
     import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile
-    X = np.zeros((len(WB), PX_, PX_), np.uint16)
+    l1_pairs = L1_BANDS_ALL if use_18_bands else (("T1", "B01"), ("T9", "B09"), ("T10", "B10"))
+    wb_cols = WB18 if use_18_bands else WB
+    X = np.zeros((len(wb_cols), PX_, PX_), np.uint16)
     with rasterio.open("/vsicurl/" + it["href"]["SCL"]) as f: scl = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.nearest); tr, crs = f.transform, f.crs
     for i, b in enumerate(L2):
         with rasterio.open("/vsicurl/" + it["href"][b]) as f: x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
         X[i] = np.where(x > 0, np.clip(x - (1000 if it["base"] >= 4 and not it["offset"] else 0), 1, 30000), 0)
     j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix={urllib.parse.quote(l1[0] + 'GRANULE/')}&maxResults=400&fields=items(name)")); nm = {n["name"][-7:-4]: n["name"] for n in j["items"] if n["name"].endswith(".jp2") and "IMG_DATA" in n["name"]}
-    for i, k in ((12, "B01"), (13, "B09"), (14, "B10")):
+    for off, (_, k) in enumerate(l1_pairs):
+        i = len(L2) + off
         with MemoryFile(get(GCS + BK + "/" + urllib.parse.quote(nm[k]))) as mf, mf.open() as f: x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
         X[i] = np.where(x > 0, np.clip(x - (1000 if int(l1[1]) >= 400 else 0), 1, 30000), 0)
     return X, scl.astype(np.uint8), tr, crs
 
 def world_tile(job):
     os.environ.update(ENV); n, kind, country, lat0, lon0, nmax, out, th, stop, done = job
+    use_18_bands = globals().get("USE_18_BANDS", True)
+    with_modis = globals().get("WITH_MODIS", False)
+    wb_cols = WB18 if use_18_bands else WB
     from rasterio.transform import from_origin; from rasterio.warp import transform
     try:
         if time.time() > stop: return n, "time limit"
@@ -112,7 +139,7 @@ def world_tile(job):
         if tile in done: return n, "duplicate tile"
         idx = l1c_index(tile); its = [i for i in its if i["day"] in idx]; er = []
         def one(i):
-            try: return world_scene(i, idx[i["day"]])
+            try: return world_scene(i, idx[i["day"]], use_18_bands=use_18_bands)
             except Exception as e: er.append(repr(e)[:120])
         with ThreadPoolExecutor(5) as ex: R = list(ex.map(one, its))
         ok = [k for k, r in enumerate(R) if r is not None and np.isin(r[1], (4, 5, 6, 7)).mean() > .35]; its, R = [its[k] for k in ok], [R[k] for k in ok]
@@ -127,17 +154,22 @@ def world_tile(job):
         with ThreadPoolExecutor(28) as ex:
             for j, z in zip(jobs, ex.map(lab, jobs)):
                 if z is not None: f = np.isfinite(z); S[j[0], j[1], j[2]][f] += z[f]; C[j[0], j[1], j[2]][f] += 1
-        def em(i):
-            try: return modis_tile(i["day"], lat, lon, d80, crs)
-            except Exception as e: er.append("modis " + repr(e)[:120]); return np.full((3, 80, 80), np.nan, np.float16)
-        with ThreadPoolExecutor(6) as ex: E = list(ex.map(em, its))
+        if with_modis:
+            def em(i):
+                try: return modis_tile(i["day"], lat, lon, d80, crs)
+                except Exception as e: er.append("modis " + repr(e)[:120]); return np.full((3, 80, 80), np.nan, np.float16)
+            with ThreadPoolExecutor(6) as ex: E_arr = np.stack(list(ex.map(em, its)))
+        else:
+            E_arr = np.empty((0,), np.float16)
         P = np.zeros((NC, NC), np.float32); near = th[(np.abs(th.latitude - lat) < 1) & (np.abs(th.longitude - lon) < 2)]
         if len(near):
             px, py = transform("EPSG:4326", crs, near.longitude.tolist(), near.latitude.tolist())
             for a, b, mw in zip(px, py, near.capacity_mw):
                 c, r = int((a - x0) // 5490), int((y0 - b) // 5490)
                 if 0 <= r < NC and 0 <= c < NC: P[r, c] += mw
-        np.savez_compressed(f"{out}/w_{tile}.npz", X=np.stack([r[0] for r in R]), scl=np.stack([r[1] for r in R]), Y=np.where(C > 0, S / np.maximum(C, 1), np.nan).astype(np.float32), n=C.astype(np.uint8), E=np.stack(E), P=P, day=np.array([int(i["day"]) for i in its]), sun=np.array([i["sun"] or np.nan for i in its], np.float32), lat=lat, lon=lon, kind=kind, country=country, bands=WB, leads=LEADS)
+        day_arr = np.array([int(i["day"]) for i in its])
+        tier_arr = _nested_curve_tiers(day_arr)
+        np.savez_compressed(f"{out}/w_{tile}.npz", X=np.stack([r[0] for r in R]), scl=np.stack([r[1] for r in R]), Y=np.where(C > 0, S / np.maximum(C, 1), np.nan).astype(np.float32), n=C.astype(np.uint8), E=E_arr, P=P, day=day_arr, curve_tier=tier_arr, sun=np.array([i["sun"] or np.nan for i in its], np.float32), lat=lat, lon=lon, kind=kind, country=country, bands=wb_cols, leads=LEADS)
         return n, dict(tile=tile, kind=kind, country=country, lat=round(lat, 2), lon=round(lon, 2), scenes=len(R), plant_mw=float(P.sum()), errors=len(er), first_error=er[:1], **{f"{g}_valid": round(float((C[:, :, i] > 0).mean()), 2) for i, g in enumerate(WG)}, **{f"{g}_med": float(np.nanmedian(np.where(C[:, 0, i] > 0, S[:, 0, i], np.nan))) if C[:, 0, i].any() else None for i, g in enumerate(WG)})
     except Exception as e: import traceback; return n, traceback.format_exc()[-500:]
 

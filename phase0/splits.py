@@ -87,10 +87,23 @@ def spatial_buffer_mask(
     te = np.asarray(is_test, dtype=bool)
     if not te.any():
         return np.zeros(len(lat_a), dtype=bool)
-    d_lat = (lat_a[:, None] - lat_a[te][None, :]) * 111.0
-    d_lon = (lon_a[:, None] - lon_a[te][None, :]) * 111.0 * np.cos(np.radians(lat_a))[:, None]
-    dist_km = np.hypot(d_lat, d_lon)
-    return (dist_km < float(buffer_km)).any(axis=1)
+    # Deduplicate (lat, lon) pairs so 5.5 km sub-cell tables do not allocate (N, N_te) float64 matrices
+    all_pts = np.column_stack([lat_a, lon_a])
+    uniq_pts, inv = np.unique(all_pts, axis=0, return_inverse=True)
+    uniq_te = np.unique(all_pts[te], axis=0)
+    u_lat = uniq_pts[:, 0]
+    u_lon = uniq_pts[:, 1]
+    t_lat = uniq_te[:, 0]
+    t_lon = uniq_te[:, 1]
+    cos_lat = np.cos(np.radians(u_lat))
+    out_u = np.zeros(len(uniq_pts), dtype=bool)
+    chunk = 1024
+    for s in range(0, len(uniq_pts), chunk):
+        e = min(s + chunk, len(uniq_pts))
+        d_lat = (u_lat[s:e, None] - t_lat[None, :]) * 111.0
+        d_lon = (u_lon[s:e, None] - t_lon[None, :]) * 111.0 * cos_lat[s:e, None]
+        out_u[s:e] = (np.hypot(d_lat, d_lon) < float(buffer_km)).any(axis=1)
+    return out_u[inv]
 
 
 def _to_yyyymmdd(val) -> int:
@@ -113,6 +126,42 @@ def temporal_split_mask(
     }
 
 
+FIXED_VAL_COUNTRIES: tuple[str, ...] = ("DEU", "ZAF", "BRA", "JPN")
+FIXED_LOCKED_TEST_COUNTRIES: tuple[str, ...] = ("IND",)
+
+
+def select_nested_curve_tiers(
+    days: Sequence[int | str],
+    tiers: tuple[int, int, int] = (10, 30, 60),
+) -> np.ndarray:
+    """
+    Partition up to 60 acquisition dates per tile into deterministic stratified nested tiers
+    such that `tier <= 10` is a strict subset of `tier <= 30`, which is a strict subset of
+    `tier <= 60`.
+    """
+    n = len(days)
+    t10, t30, t60 = tiers
+    out = np.full(n, t60, dtype=np.int16)
+    if n == 0:
+        return out
+    order = np.argsort([_to_yyyymmdd(d) for d in days])
+    k10 = set(np.unique(np.linspace(0, n - 1, min(n, t10)).astype(int)).tolist())
+    rem_30 = [i for i in range(n) if i not in k10]
+    need_30 = max(0, min(n, t30) - len(k10))
+    if rem_30 and need_30 > 0:
+        pick_30 = {rem_30[j] for j in np.unique(np.linspace(0, len(rem_30) - 1, min(len(rem_30), need_30)).astype(int))}
+    else:
+        pick_30 = set()
+    for pos, orig_idx in enumerate(order):
+        if pos in k10:
+            out[orig_idx] = t10
+        elif pos in pick_30:
+            out[orig_idx] = t30
+        else:
+            out[orig_idx] = t60
+    return out
+
+
 def build_split_assignments(
     countries: Sequence[str],
     lat: Sequence[float],
@@ -125,15 +174,20 @@ def build_split_assignments(
     buffer_km: float = 250.0,
     dev_end_yyyymmdd: int = 20241231,
     test_start_yyyymmdd: int = 20250101,
+    fixed_val_countries: Sequence[str] | None = None,
 ) -> dict[str, np.ndarray]:
     """Assign each sample to train / val / locked_test / excluded_buffer without spatial or temporal leaks."""
-    if val_fold == test_fold or not (0 <= val_fold < n_folds):
+    if fixed_val_countries is None and (val_fold == test_fold or not (0 <= val_fold < n_folds)):
         raise ValueError(f"val_fold ({val_fold}) must be distinct from test_fold ({test_fold}) in [0, {n_folds})")
 
-    folds = make_country_folds(countries, n_folds=n_folds, locked_countries=locked_countries, test_fold=test_fold)
+    c_arr = np.asarray(countries, dtype=str)
+    folds = make_country_folds(c_arr, n_folds=n_folds, locked_countries=locked_countries, test_fold=test_fold)
     is_locked_geo = folds == test_fold
     near_locked = spatial_buffer_mask(lat, lon, is_locked_geo, buffer_km=buffer_km) & (~is_locked_geo)
-    is_val_geo = (folds == val_fold) & (~is_locked_geo)
+    if fixed_val_countries is not None:
+        is_val_geo = np.isin(c_arr, list(fixed_val_countries)) & (~is_locked_geo)
+    else:
+        is_val_geo = (folds == val_fold) & (~is_locked_geo)
     near_val = spatial_buffer_mask(lat, lon, is_val_geo, buffer_km=buffer_km) & (~is_val_geo)
 
     if days is not None:
