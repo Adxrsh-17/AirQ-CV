@@ -1,0 +1,20 @@
+{
+  "id": "adarshpradeep17/airq-world-pilot-100",
+  "title": "airq-world-pilot-100",
+  "code_file": "extract_pilot.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "earth-observation",
+    "sentinel-2",
+    "air-quality"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": []
+}

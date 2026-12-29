@@ -111,6 +111,12 @@ class QuantileTrainerConfig:
     weight_decay: float = 1e-2
     quantiles: tuple[float, ...] = DEFAULT_QUANTILES
     horizons: tuple[int, ...] = HORIZONS_DAYS
+    use_amp: bool = True
+    use_cosine_lr: bool = True
+    early_stopping: bool = True
+    eval_interval: int = 5
+    patience: int = 15
+    device_id: int | None = None
     seed: int = 0
 
 
@@ -188,30 +194,95 @@ class SplitCQRCalibrator:
         Y_tr = Y_arr[tr_mask]
         Y_cal = Y_arr[is_cal]
 
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            dev_idx = 0 if cfg.device_id is None else int(cfg.device_id) % torch.cuda.device_count()
+            dev = torch.device(f"cuda:{dev_idx}")
+            torch.backends.cudnn.benchmark = True
+        else:
+            dev = torch.device("cpu")
         self._device = dev
+        use_amp = bool(cfg.use_amp and dev.type == "cuda")
         self._model = MultiHorizonQuantileNet(
             Z_tr.shape[1], n_horizons=n_horizons, quantiles=cfg.quantiles, hidden=cfg.hidden_dim, dropout=cfg.dropout
         ).to(dev)
         opt = torch.optim.AdamW(self._model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        sched = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.05)
+            if cfg.use_cosine_lr
+            else None
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-        Xt = torch.from_numpy(Z_tr).to(dev)
-        Yt = torch.from_numpy(np.nan_to_num(Y_tr, nan=0.0)).to(dev)
-        Mt = torch.from_numpy(np.isfinite(Y_tr)).to(dev)
+        # Hold out a small internal val slice from I1 ONLY so I2 stays untouched for conformal calibration
         n_s = len(Z_tr)
-        bs = min(cfg.batch_size, n_s)
+        if cfg.early_stopping and n_s >= 64:
+            p_i1 = rng.permutation(n_s)
+            n_val_i1 = max(8, int(0.15 * n_s))
+            val_i1 = p_i1[:n_val_i1]
+            tr_i1 = p_i1[n_val_i1:]
+        else:
+            val_i1 = None
+            tr_i1 = np.arange(n_s)
 
-        for _ in range(cfg.epochs):
+        if dev.type == "cuda":
+            Xt = torch.from_numpy(Z_tr[tr_i1]).pin_memory().to(dev, non_blocking=True)
+            Yt = torch.from_numpy(np.nan_to_num(Y_tr[tr_i1], nan=0.0)).pin_memory().to(dev, non_blocking=True)
+            Mt = torch.from_numpy(np.isfinite(Y_tr[tr_i1])).pin_memory().to(dev, non_blocking=True)
+        else:
+            Xt = torch.from_numpy(Z_tr[tr_i1]).to(dev)
+            Yt = torch.from_numpy(np.nan_to_num(Y_tr[tr_i1], nan=0.0)).to(dev)
+            Mt = torch.from_numpy(np.isfinite(Y_tr[tr_i1])).to(dev)
+
+        Xv_i1 = Yv_i1 = Mv_i1 = None
+        if val_i1 is not None:
+            Xv_i1 = torch.from_numpy(Z_tr[val_i1]).to(dev)
+            Yv_i1 = torch.from_numpy(np.nan_to_num(Y_tr[val_i1], nan=0.0)).to(dev)
+            Mv_i1 = torch.from_numpy(np.isfinite(Y_tr[val_i1])).to(dev)
+
+        n_fit = len(tr_i1)
+        bs = min(cfg.batch_size, n_fit)
+        best_val = float("inf")
+        best_state = None
+        stale_epochs = 0
+
+        for ep in range(cfg.epochs):
             self._model.train()
-            perm = rng.permutation(n_s)
-            for s in range(0, n_s, bs):
+            perm = rng.permutation(n_fit)
+            stepped = False
+            for s in range(0, n_fit, bs):
                 idx = perm[s : s + bs]
-                q_pred = self._model(Xt[idx])
-                loss = pinball_loss(Yt[idx], q_pred, cfg.quantiles, mask=Mt[idx])
-                opt.zero_grad()
-                loss.backward()
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    q_pred = self._model(Xt[idx])
+                loss = pinball_loss(Yt[idx], q_pred.float(), cfg.quantiles, mask=Mt[idx])
+                opt.zero_grad(set_to_none=True)
+                prev_scale = scaler.get_scale() if use_amp else None
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(self._model.parameters(), 2.0)
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
+                if (not use_amp) or scaler.get_scale() >= prev_scale:
+                    stepped = True
+
+            if sched is not None and stepped:
+                sched.step()
+
+            if Xv_i1 is not None and ((ep + 1) % max(cfg.eval_interval, 1) == 0 or ep == cfg.epochs - 1):
+                self._model.eval()
+                with torch.no_grad():
+                    vq = self._model(Xv_i1).float()
+                    v_loss = float(pinball_loss(Yv_i1, vq, cfg.quantiles, mask=Mv_i1).item())
+                if v_loss < best_val - 1e-6:
+                    best_val = v_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in self._model.state_dict().items()}
+                    stale_epochs = 0
+                else:
+                    stale_epochs += cfg.eval_interval
+                    if stale_epochs >= cfg.patience:
+                        break
+
+        if best_state is not None:
+            self._model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
 
         # Calibrate conformity scores E_i = max(q_lo - Y_i, Y_i - q_hi) on held-out I2 (Eq. 6)
         cal_q = self.predict_raw_quantiles(X_dev[is_cal])

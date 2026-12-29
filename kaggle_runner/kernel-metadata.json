@@ -12,7 +12,9 @@
     "gpu"
   ],
   "dataset_sources": [],
-  "kernel_sources": [],
+  "kernel_sources": [
+    "adarshpradeep17/airq-world-pilot-100"
+  ],
   "competition_sources": [],
   "model_sources": []
 }
