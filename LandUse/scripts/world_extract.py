@@ -45,7 +45,10 @@ def pick_scenes(lat, lon, nmax, seed, nodata=15):
     R = []
     for f in items:
         p = f["properties"]
-        if all(v in f["assets"] for v in L2.values()): R.append(dict(tile=tile, day=p["datetime"][:10].replace("-", ""), href={**{b: f["assets"][a]["href"] for b, a in L2.items()}, "SCL": f["assets"]["scl"]["href"]}, offset=bool(p.get("earthsearch:boa_offset_applied")), base=float(p.get("s2:processing_baseline", 0) or 0), sun=p.get("view:sun_elevation")))
+        if all(v in f["assets"] for v in L2.values()):
+            dt_str = str(p.get("datetime", ""))
+            hms = dt_str[11:19].replace(":", "") if len(dt_str) >= 19 else ""
+            R.append(dict(tile=tile, day=p["datetime"][:10].replace("-", ""), sat=str(f["id"])[:3], obs_time=hms, href={**{b: f["assets"][a]["href"] for b, a in L2.items()}, "SCL": f["assets"]["scl"]["href"]}, offset=bool(p.get("earthsearch:boa_offset_applied")), base=float(p.get("s2:processing_baseline", 0) or 0), sun=p.get("view:sun_elevation")))
     return tile, sorted(R, key=lambda r: r["day"])
 
 _ls = {}
@@ -110,19 +113,58 @@ def _nested_curve_tiers(day_ints):
         out[orig] = 10 if pos in k10 else (30 if pos in pick30 else 60)
     return out
 
+def l1c_index_candidates(tile):
+    """day -> list of (prefix, baseline_N, rel_orbit, sat, hms) GCS L1C products for one tile."""
+    by_day, tok = {}, ""
+    while True:
+        j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix=tiles/{int(tile[:-3])}/{tile[-3]}/{tile[-2:]}/&delimiter=/&maxResults=1000" + (f"&pageToken={urllib.parse.quote(tok)}" if tok else "")))
+        for p in j.get("prefixes", []):
+            m = re.search(r"(S2[ABC])_MSIL1C_(\d{8})T(\d{6})_N(\d{4})_R(\d{3})", p)
+            if m:
+                sat, day, hms, base_n, rel_r = m[1], m[2], m[3], m[4], int(m[5])
+                by_day.setdefault(day, []).append((p, base_n, rel_r, sat, hms))
+        tok = j.get("nextPageToken", "")
+        if not tok:
+            return by_day
+
+def match_l1c_product(cand_map, it):
+    """Match an EarthSearch L2A item to the same-platform/same-overpass GCS MSIL1C folder."""
+    cands = cand_map.get(it["day"], [])
+    if not cands:
+        return None
+    sat = it.get("sat")
+    same_sat = [c for c in cands if not sat or len(c) < 4 or c[3] == sat]
+    pool = same_sat if same_sat else cands
+    obs_hms = str(it.get("obs_time") or "")
+    def _score(c):
+        base_score = int(c[1])
+        time_diff = abs(int(c[4]) - int(obs_hms)) if (len(c) >= 5 and c[4].isdigit() and obs_hms.isdigit()) else 0
+        return (base_score, -time_diff)
+    return max(pool, key=_score)
+
 def world_scene(it, l1, use_18_bands=True):
-    import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile
+    import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile; from rasterio.vrt import WarpedVRT
     l1_pairs = L1_BANDS_ALL if use_18_bands else (("T1", "B01"), ("T9", "B09"), ("T10", "B10"))
     wb_cols = WB18 if use_18_bands else WB
     X = np.zeros((len(wb_cols), PX_, PX_), np.uint16)
     with rasterio.open("/vsicurl/" + it["href"]["SCL"]) as f: scl = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.nearest); tr, crs = f.transform, f.crs
     for i, b in enumerate(L2):
-        with rasterio.open("/vsicurl/" + it["href"][b]) as f: x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
+        with rasterio.open("/vsicurl/" + it["href"][b]) as f:
+            if f.nodata is None:
+                with WarpedVRT(f, src_nodata=0, nodata=0, width=PX_, height=PX_, resampling=Resampling.average) as vrt:
+                    x = vrt.read(1).astype(np.float32)
+            else:
+                x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
         X[i] = np.where(x > 0, np.clip(x - (1000 if it["base"] >= 4 and not it["offset"] else 0), 1, 30000), 0)
     j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix={urllib.parse.quote(l1[0] + 'GRANULE/')}&maxResults=400&fields=items(name)")); nm = {n["name"][-7:-4]: n["name"] for n in j["items"] if n["name"].endswith(".jp2") and "IMG_DATA" in n["name"]}
     for off, (_, k) in enumerate(l1_pairs):
         i = len(L2) + off
-        with MemoryFile(get(GCS + BK + "/" + urllib.parse.quote(nm[k]))) as mf, mf.open() as f: x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
+        with MemoryFile(get(GCS + BK + "/" + urllib.parse.quote(nm[k]))) as mf, mf.open() as f:
+            if f.nodata is None:
+                with WarpedVRT(f, src_nodata=0, nodata=0, width=PX_, height=PX_, resampling=Resampling.average) as vrt:
+                    x = vrt.read(1).astype(np.float32)
+            else:
+                x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
         X[i] = np.where(x > 0, np.clip(x - (1000 if int(l1[1]) >= 400 else 0), 1, 30000), 0)
     return X, scl.astype(np.uint8), tr, crs
 
@@ -137,12 +179,19 @@ def world_tile(job):
         tile, its = pick_scenes(lat0, lon0, nmax, n)
         if len(its) < 4: return n, f"only {len(its)} clear scenes"
         if tile in done: return n, "duplicate tile"
-        idx = l1c_index(tile); its = [i for i in its if i["day"] in idx]; er = []
-        def one(i):
-            try: return world_scene(i, idx[i["day"]], use_18_bands=use_18_bands)
+        cand_map = l1c_index_candidates(tile)
+        matched = []
+        for it in its:
+            m_l1 = match_l1c_product(cand_map, it)
+            if m_l1 is not None:
+                matched.append((it, m_l1))
+        er = []
+        def one(pair):
+            it, m_l1 = pair
+            try: return world_scene(it, m_l1, use_18_bands=use_18_bands)
             except Exception as e: er.append(repr(e)[:120])
-        with ThreadPoolExecutor(5) as ex: R = list(ex.map(one, its))
-        ok = [k for k, r in enumerate(R) if r is not None and np.isin(r[1], (4, 5, 6, 7)).mean() > .35]; its, R = [its[k] for k in ok], [R[k] for k in ok]
+        with ThreadPoolExecutor(5) as ex: R = list(ex.map(one, matched))
+        ok = [k for k, r in enumerate(R) if r is not None and (np.isin(r[1], (4, 5, 6, 7)) & np.all(r[0] > 0, axis=0)).mean() > .35]; its, R = [matched[k][0] for k in ok], [R[k] for k in ok]
         if len(R) < 4: return n, f"{len(R)} readable; {er[:1]}"
         tr, crs = R[0][2], R[0][3]; x0, y0 = tr.c, tr.f; dst, d80 = from_origin(x0, y0, 109800 / NC, 109800 / NC), from_origin(x0, y0, 109800 / 80, 109800 / 80); (lon,), (lat,) = transform(crs, "EPSG:4326", [x0 + 54900], [y0 - 54900])
         jobs = [(k, a, g, dt.datetime.strptime(i["day"], "%Y%m%d").date() + dt.timedelta(days=l + o)) for k, i in enumerate(its) for a, l in enumerate(LEADS) for o in ((0,) if l == 0 else (-2, -1, 0, 1, 2)) for g in range(3)]; S = np.zeros((len(its), 6, 3, NC, NC)); C = np.zeros_like(S)
@@ -174,11 +223,19 @@ def world_tile(job):
     except Exception as e: import traceback; return n, traceback.format_exc()[-500:]
 
 def world_main(out, shard, shards, nmax, hours, limit=None):
-    import pandas as pd; from concurrent.futures import as_completed
-    t0 = time.time(); pl, th = places(); o = np.random.default_rng(1).permutation(np.arange(16, len(pl))); o = np.r_[np.arange(16), o]; mine = [int(k) for k in o[shard::shards]] if not limit else [0, 2] + [int(k) for k in o[16:16 + limit]]; log(len(pl), "places,", len(mine), "in this shard,", len({p[1] for p in pl}), "countries"); rows = []
-    with ProcessPoolExecutor(4) as ex:
-        for k, f in enumerate(as_completed([ex.submit(world_tile, (n, *pl[n], nmax, out, th, t0 + hours * 3600, ())) for n in mine])):
-            n, r = f.result(); log(k + 1, pl[n][:2], r); rows += [dict(place=n, **r)] if isinstance(r, dict) else []; pd.DataFrame(rows).to_csv(f"{out}/world_index_{shard}.csv", index=False)
-    log("done", len(rows), "tiles", sum(r["scenes"] for r in rows), "scenes")
+    import pandas as pd, glob
+    t0 = time.time(); pl, th = places(); o = np.random.default_rng(1).permutation(np.arange(16, len(pl))); o = np.r_[np.arange(16), o]; mine = [int(k) for k in o[shard::shards]] if not limit else [0, 2] + [int(k) for k in o[16:16 + limit]]; log(len(pl), "places,", len(mine), "in this shard,", len({p[1] for p in pl}), "countries")
+    os.makedirs(out, exist_ok=True); done = {os.path.basename(p)[2:-4] for p in glob.glob(f"{out}/w_*.npz")}; idx_csv = f"{out}/world_index_{shard}.csv"; fail_csv = f"{out}/world_failures_{shard}.csv"
+    prev_places = set(pd.read_csv(idx_csv)["place"].tolist()) if os.path.isfile(idx_csv) and os.path.getsize(idx_csv) > 0 else set()
+    rows = pd.read_csv(idx_csv).to_dict("records") if os.path.isfile(idx_csv) and os.path.getsize(idx_csv) > 0 else []
+    fails = pd.read_csv(fail_csv).to_dict("records") if os.path.isfile(fail_csv) and os.path.getsize(fail_csv) > 0 else []
+    stop_ts = t0 + hours * 3600
+    for k, n in enumerate(mine):
+        if n in prev_places: continue
+        if time.time() > stop_ts: break
+        n_res, r = world_tile((n, *pl[n], nmax, out, th, stop_ts, frozenset(done))); log(k + 1, pl[n][:2], r)
+        if isinstance(r, dict): done.add(r["tile"]); rows.append(dict(place=n, **r)); pd.DataFrame(rows).to_csv(idx_csv, index=False)
+        else: fails.append(dict(place=n, kind=pl[n][0], country=pl[n][1], reason=str(r)[:300])); pd.DataFrame(fails).to_csv(fail_csv, index=False)
+    log("done", len(rows), "tiles", sum(r.get("scenes", 0) for r in rows), "scenes")
 
 if __name__ == "__main__": world_main("/kaggle/working", SHARD, 3, 10, 10.5, LIMIT)

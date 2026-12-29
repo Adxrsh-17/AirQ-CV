@@ -98,6 +98,14 @@ sentinel2:
       wavelength_nm: 665
       role: l1c_red_haze_control
   valid_scl_classes: [4, 5, 6, 7]
+  subcell_min_valid_pixel_frac: 0.50
+  l1c_matching_rule: "match same (day, platform S2A/S2B/S2C, closest sensing time) before WarpedVRT src_nodata=0"
+
+fixed_plume_343m_tiles:
+  selection_rule: "Pre-registered offline from places(seed=0) + WRI thermal capacity BEFORE inspecting gas/plume outputs; strictly train countries only for development/tuning"
+  pilot_plants_8_train_only: ["39RVK", "50SKH", "17RNM", "36SXA", "46QBM", "33UVR", "34TGQ", "34TDQ"]
+  pilot_controls_8_train_only: ["11TNL", "47MRR", "36JVT", "44UNV", "31NCJ", "47RLH", "33TWJ", "33KVA"]
+  locked_ind_eval_only_4: ["44PLT", "43PHK", "44RLU", "44PKC"]
 
 modis_so2_ablation_only:
   source: "planetary-computer modis-21A2-061"

@@ -127,7 +127,7 @@ def load_decoupled_cache(
                 dst = os.path.join(local_raw, os.path.basename(rf))
                 if not os.path.exists(dst):
                     os.symlink(rf, dst)
-            build_cache_bundle(local_raw, local_cache, exclude_countries=(), min_valid_frac=0.30)
+            build_cache_bundle(local_raw, local_cache, exclude_countries=(), min_valid_frac=0.50)
             p_sub = os.path.join(local_cache, "subcells_5500m.npz")
             if os.path.isfile(p_sub):
                 sub_npz_list = [p_sub]

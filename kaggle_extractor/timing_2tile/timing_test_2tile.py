@@ -76,25 +76,34 @@ for seed_n, kind, country, lat0, lon0 in TEST_TILES:
     rep["stac_search_sec"] = round(t_stac - t0, 2)
     rep["n_stac_scenes_lt20cloud"] = len(its)
 
-    idx = ns["l1c_index"](tile)
-    its_matched = [i for i in its if i["day"] in idx]
+    cand_map = ns["l1c_index_candidates"](tile)
+    matched_pairs = []
+    for it_obj in its:
+        m_l1 = ns["match_l1c_product"](cand_map, it_obj)
+        if m_l1 is not None:
+            matched_pairs.append((it_obj, m_l1))
     t_l1c = time.time()
     rep["l1c_index_sec"] = round(t_l1c - t_stac, 2)
-    rep["n_l1c_matched_scenes"] = len(its_matched)
+    rep["n_l1c_matched_scenes"] = len(matched_pairs)
 
     s2_errors = []
 
-    def _one_s2(it_obj):
+    def _one_s2(pair):
+        it_obj, m_l1 = pair
         try:
-            return ns["world_scene"](it_obj, idx[it_obj["day"]], use_18_bands=True)
+            return ns["world_scene"](it_obj, m_l1, use_18_bands=True)
         except Exception as e:
             s2_errors.append(f"{it_obj['day']}: {repr(e)[:120]}")
             return None
 
     with ThreadPoolExecutor(5) as ex:
-        R_raw = list(ex.map(_one_s2, its_matched))
-    ok = [k for k, r in enumerate(R_raw) if r is not None and np.isin(r[1], (4, 5, 6, 7)).mean() > 0.35]
-    its_ok = [its_matched[k] for k in ok]
+        R_raw = list(ex.map(_one_s2, matched_pairs))
+    ok = [
+        k
+        for k, r in enumerate(R_raw)
+        if r is not None and (np.isin(r[1], (4, 5, 6, 7)) & np.all(r[0] > 0, axis=0)).mean() > 0.35
+    ]
+    its_ok = [matched_pairs[k][0] for k in ok]
     R = [R_raw[k] for k in ok]
     t_s2 = time.time()
     rep["s2_18band_download_sec"] = round(t_s2 - t_l1c, 2)
@@ -218,6 +227,16 @@ for seed_n, kind, country, lat0, lon0 in TEST_TILES:
         )
     rep["band_audit"] = band_table
 
+    l2_all_pos = np.all(X_stack[:, :12, :, :] > 0, axis=1)
+    l1_any_zero = np.any(X_stack[:, 12:, :, :] <= 0, axis=1)
+    scl_clear = np.isin(scl_stack, (4, 5, 6, 7))
+    rep["l1c_zero_where_l2a_valid"] = {
+        "all_pixels_count": int((l2_all_pos & l1_any_zero).sum()),
+        "all_pixels_frac": round(float((l2_all_pos & l1_any_zero).mean()), 6),
+        "clear_pixels_count": int((scl_clear & l2_all_pos & l1_any_zero).sum()),
+        "clear_pixels_frac": round(float((scl_clear & l2_all_pos & l1_any_zero).mean()), 6),
+    }
+
     gas_stats = {}
     scale_map = {"NO2": ("umol/m2", 1e6), "SO2": ("umol/m2", 1e6), "CO": ("mmol/m2", 1e3)}
     for gi, gn in enumerate(GN):
@@ -237,8 +256,49 @@ for seed_n, kind, country, lat0, lon0 in TEST_TILES:
     tile_reports.append(rep)
 
 t_pack0 = time.time()
-manifest = build_cache_bundle(tile_dir=raw_dir, out_dir=out_dir, exclude_countries=(), min_valid_frac=0.30)
+manifest = build_cache_bundle(tile_dir=raw_dir, out_dir=out_dir, exclude_countries=(), min_valid_frac=0.50)
 t_pack1 = time.time()
+
+# Verify that a resumed shard can read previously saved w_*.npz & state from a previous run directory
+from scripts.shard_extractor import get_shard_place_indices, run_shard_extraction
+
+pl_world, th_world = ns["places"](seed=0)
+prev_run_dir = os.path.join(out_dir, "prev_ind_run")
+resume_check_dir = os.path.join(out_dir, "resume_verify_shard")
+os.makedirs(os.path.join(prev_run_dir, "world_tiles"), exist_ok=True)
+import shutil
+shutil.copy2(os.path.join(raw_dir, "w_44PLT.npz"), os.path.join(prev_run_dir, "world_tiles", "w_44PLT.npz"))
+with open(os.path.join(prev_run_dir, "shard_state_0.json"), "w", encoding="utf-8") as f:
+    json.dump({"completed_places": [0], "permanent_skips": [], "completed_tiles": ["44PLT"], "runs": 1}, f)
+
+probe_calls = []
+def _probe_tile(job):
+    probe_calls.append(int(job[0]))
+    return int(job[0]), "time limit"
+
+ind0_places = get_shard_place_indices(pl_world, mode="locked_ind", shard=0, shards=2)
+resume_manifest = run_shard_extraction(
+    mode="locked_ind",
+    shard=0,
+    shards=2,
+    pl=pl_world,
+    th=th_world,
+    world_tile_fn=_probe_tile,
+    out_root=resume_check_dir,
+    max_hours=0.01,
+    max_workers=1,
+    min_valid_frac=0.50,
+    resume_dirs=(prev_run_dir,),
+)
+resume_verification = {
+    "target_shard": "locked_ind_0",
+    "place_0_in_shard": int(ind0_places[0]),
+    "place_0_skipped_without_call": (0 not in probe_calls),
+    "skipped_on_resume": int(resume_manifest["skipped_on_resume"]),
+    "loaded_prev_tiles": int(resume_manifest["n_kept_tiles"]),
+    "loaded_subcells": int(resume_manifest["n_subcells"]),
+    "saved_plume_tiles": resume_manifest["plume_tiles_saved"],
+}
 
 sub_path = os.path.join(out_dir, "subcells_5500m.npz")
 plume_path = os.path.join(out_dir, "plume_tiles_343m.npz")
@@ -250,6 +310,7 @@ final = {
         "plume_tiles_343m_npz": round(os.path.getsize(plume_path) / (1024 * 1024), 2) if os.path.isfile(plume_path) else 0.0,
     },
     "manifest": manifest,
+    "resume_verification": resume_verification,
     "tiles": tile_reports,
 }
 

@@ -146,4 +146,145 @@ def test_make_world_18band_60d_pilot_and_locked_ind_compile(tmp_path):
         )
         assert res.returncode == 0, res.stderr
     assert os.path.isfile(str(tmp_path / "pilot_dev_0" / "world.py"))
-    assert os.path.isfile(str(tmp_path / "locked_ind" / "world.py"))
+    assert os.path.isfile(str(tmp_path / "pilot_dev_3" / "world.py"))
+    assert os.path.isfile(str(tmp_path / "locked_ind_0" / "world.py"))
+    assert os.path.isfile(str(tmp_path / "locked_ind_1" / "world.py"))
+
+
+def test_fixed_plume_pilot_list_excludes_val_and_test_countries():
+    """Dev plume allowlist must strictly exclude validation, unseen-test, and locked countries."""
+    from scripts.extract_subcell_cache import FIXED_PLUME_PILOT_COUNTRIES, FIXED_PLUME_PILOT_TILES
+
+    forbidden = set(FIXED_VAL_COUNTRIES) | set(FIXED_UNSEEN_TEST_COUNTRIES) | set(FIXED_LOCKED_TEST_COUNTRIES)
+    assert len(FIXED_PLUME_PILOT_TILES) == 16
+    assert set(FIXED_PLUME_PILOT_COUNTRIES) == set(FIXED_PLUME_PILOT_TILES)
+    for tile, ctry in FIXED_PLUME_PILOT_COUNTRIES.items():
+        assert ctry not in forbidden, f"Tile {tile} from held-out country {ctry} leaked into dev plume list"
+
+
+def test_l1c_same_platform_orbit_matching():
+    """Reproduce and verify fix for Riyadh 38RQN & Neyveli 44PLT cross-orbit L1C mismatches."""
+    import pathlib
+
+    s2_src = pathlib.Path("LandUse/scripts/s2_bands13_extract.py").read_text(encoding="utf-8").split('if __name__ == "__main__"')[0]
+    w_src = pathlib.Path("LandUse/scripts/world_extract.py").read_text(encoding="utf-8").split('if __name__ == "__main__"')[0]
+    ns: dict = {}
+    exec(compile(s2_src + "\n" + w_src, "world_test_l1c", "exec"), ns)
+
+    # Simulated GCS candidates for 38RQN 20250317: both S2A R049 (75.5% nodata) and S2B R006 (full)
+    cands = {
+        "20250317": [
+            ("tiles/38/R/QN/S2A_MSIL1C_20250317T073021_N0511_R049_T38RQN_20250317T083043.SAFE/", "0511", 49, "S2A", "073021"),
+            ("tiles/38/R/QN/S2B_MSIL1C_20250317T071619_N0511_R006_T38RQN_20250317T091334.SAFE/", "0511", 6, "S2B", "071619"),
+        ]
+    }
+    picked_l2a_s2b = {"day": "20250317", "sat": "S2B", "obs_time": "073257"}
+    matched = ns["match_l1c_product"](cands, picked_l2a_s2b)
+    assert matched is not None
+    assert matched[2] == 6 and matched[3] == "S2B"
+
+
+def test_joint_pixel_masking_drops_partial_l1c_zero_subcells(tmp_path):
+    """Sub-cells where SCL & L2A are clear/positive but >50% L1C pixels are 0 must be dropped."""
+    from scripts.extract_subcell_cache import FIXED_PLUME_PILOT_TILES
+
+    fpath = tmp_path / "w_39RVK.npz"
+    _write_18band_tile(str(fpath), "BHR", 26.18, 50.62, n_dates=6)
+    z = dict(np.load(fpath, allow_pickle=False))
+    X = z["X"].copy()
+    # Cell (0, 0) spans pixels [0:2, 0:2] -> zero out 3 of 4 L1C pixels (valid_frac = 0.25 < 0.50)
+    X[0, 12:, 0, 0] = 0
+    X[0, 12:, 0, 1] = 0
+    X[0, 12:, 1, 0] = 0
+    # Cell (0, 1) spans pixels [0:2, 2:4] -> zero out 1 of 4 L1C pixels (valid_frac = 0.75 >= 0.50)
+    X[0, 12:, 0, 2] = 0
+    z["X"] = X
+    np.savez(fpath, **z)
+
+    sub = extract_subcells_from_tile_npz(str(fpath), min_valid_frac=0.50)
+    assert sub is not None
+    st = sub.pop("_stats")
+    assert st["n_l1_zero_on_valid_l2_px"] == 4
+    pairs_t0 = {(int(r), int(c)) for t, r, c in zip(sub["days"], sub["cell_r"], sub["cell_c"]) if t == sub["days"][0]}
+    assert (0, 0) not in pairs_t0
+    assert (0, 1) in pairs_t0
+    row01 = np.where((sub["days"] == sub["days"][0]) & (sub["cell_r"] == 0) & (sub["cell_c"] == 1))[0][0]
+    assert np.isclose(sub["valid_frac"][row01], 0.75)
+
+    # Also write an unlisted tile and confirm strict fixed-plume-list filtering skips it
+    _write_18band_tile(str(tmp_path / "w_UNLISTED.npz"), "USA", 33.0, -83.8, n_dates=6)
+    out_dir = tmp_path / "packed"
+    manifest = build_cache_bundle(
+        str(tmp_path),
+        str(out_dir),
+        exclude_countries=("IND",),
+        min_valid_frac=0.50,
+        allowed_plume_tiles=FIXED_PLUME_PILOT_TILES,
+        enforce_fixed_plume_list=True,
+    )
+    assert manifest["plume_tiles_saved"] == ["39RVK"]
+    plume = np.load(out_dir / "plume_tiles_343m.npz", allow_pickle=False)
+    assert "39RVK__X" in plume and "UNLISTED__X" not in plume
+
+
+def test_six_shard_extractor_resume_and_failure_logging(tmp_path):
+    """Verify per-tile checkpointing, failure CSV logging, zero-repeat resume, and <9h serial plan."""
+    from scripts.shard_extractor import estimate_6_shard_plan, get_shard_place_indices, run_shard_extraction
+
+    # Synthetic `places` list matching indices >=16 non-IND plus IND places
+    pl = [("TN", "IND", 11.5, 79.4) if i < 16 else (("other", "IND", 20.0, 78.0) if i < 58 else ("plant", "USA", 33.0, -84.0)) for i in range(200)]
+    p0 = get_shard_place_indices(pl, mode="pilot", shard=0, shards=4, max_pilot_tiles=100)
+    i0 = get_shard_place_indices(pl, mode="locked_ind", shard=0, shards=2)
+    i1 = get_shard_place_indices(pl, mode="locked_ind", shard=1, shards=2)
+    assert len(p0) == 25
+    assert len(i0) + len(i1) == 58 and abs(len(i0) - len(i1)) <= 1
+    assert estimate_6_shard_plan(pl)["totals"]["total_places"] == 158
+
+    calls: list[int] = []
+    fail_once = {p0[1]}
+
+    def fake_world_tile(job):
+        n, kind, ctry, lat0, lon0, nmax, out_dir, th, stop_ts, done = job
+        calls.append(n)
+        if n in fail_once:
+            fail_once.remove(n)
+            return n, "time limit"
+        if n == p0[2]:
+            return n, "only 2 clear scenes"
+        tname = f"39RVK" if n == p0[0] else f"TILE{n}"
+        _write_18band_tile(os.path.join(out_dir, f"w_{tname}.npz"), ctry, lat0, lon0, n_dates=6)
+        return n, {"tile": tname, "kind": kind, "country": ctry, "scenes": 6, "errors": 0}
+
+    out_root = tmp_path / "shard0"
+    m1 = run_shard_extraction(
+        mode="pilot",
+        shard=0,
+        shards=4,
+        pl=pl,
+        th=None,
+        world_tile_fn=fake_world_tile,
+        out_root=str(out_root),
+        max_workers=1,
+        min_valid_frac=0.50,
+    )
+    assert m1["paused_for_budget"] is True
+    assert os.path.isfile(out_root / "shard_state_0.json")
+    assert os.path.isfile(out_root / "shard_failures_0.csv")
+    calls_before_resume = len(calls)
+
+    # Re-run: p0[0] must NOT be repeated, p0[1] (transient time limit) MUST be retried, p0[2] stays permanently skipped once reached
+    m2 = run_shard_extraction(
+        mode="pilot",
+        shard=0,
+        shards=4,
+        pl=pl,
+        th=None,
+        world_tile_fn=fake_world_tile,
+        out_root=str(out_root),
+        max_workers=1,
+        min_valid_frac=0.50,
+    )
+    assert p0[0] not in calls[calls_before_resume:]
+    assert p0[1] in calls[calls_before_resume:]
+    assert m2["skipped_on_resume"] >= 1
+    assert "39RVK" in m2["plume_tiles_saved"]
