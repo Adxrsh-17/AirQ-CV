@@ -54,6 +54,7 @@ from phase0.baselines import (
     SeasonOnlyBaseline,
 )
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
+from phase0.learning_curve import run_baseline_learning_curve
 from phase0.splits import (
     FIXED_LOCKED_TEST_COUNTRIES,
     FIXED_UNSEEN_TEST_COUNTRIES,
@@ -196,14 +197,16 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
     te_locked = payload["te_locked"]
     te_unseen = payload["te_unseen"]
     te_forward = payload["te_forward"]
+    dev_only = bool(payload.get("dev_only", False))
 
     ok_tr = tr & np.isfinite(y_now)
     ok_va = va & np.isfinite(y_now)
-    ok_te = te_locked & np.isfinite(y_now)
-    ok_unseen = te_unseen & np.isfinite(y_now)
-    ok_fwd = te_forward & np.isfinite(y_now)
-    if ok_tr.sum() < 12 or ok_te.sum() < 6:
-        return g_name, {"status": "insufficient_samples", "n_tr": int(ok_tr.sum()), "n_te": int(ok_te.sum())}
+    ok_te = (np.zeros_like(tr) if dev_only else te_locked) & np.isfinite(y_now)
+    ok_unseen = (np.zeros_like(tr) if dev_only else te_unseen) & np.isfinite(y_now)
+    ok_fwd = (np.zeros_like(tr) if dev_only else te_forward) & np.isfinite(y_now)
+    min_eval_need = ok_va.sum() >= 4 if dev_only else ok_te.sum() >= 6
+    if ok_tr.sum() < 12 or not min_eval_need:
+        return g_name, {"status": "insufficient_samples", "n_tr": int(ok_tr.sum()), "n_va": int(ok_va.sum()), "n_te": int(ok_te.sum())}
 
     season_m = SeasonOnlyBaseline().fit(days[ok_tr], y_now[ok_tr])
     lgbm_m = LightGBMBandsBaseline(n_estimators=120, min_child_samples=10, random_state=0).fit(X[ok_tr], y_now[ok_tr], fnames)
@@ -220,10 +223,11 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
     sw = compute_shortcut_sample_weights(grp_ids, res_tr, group_power=0.75, conflict_boost=1.5)
 
     # Pure speedups only (use_amp=True, device_id=dev_id); baseline optimization kept intact
+    nn_epochs = int(payload.get("nn_epochs", 100))
     erm_m = GroupDROTrainer(
         GroupDROConfig(
             mode="erm",
-            epochs=100,
+            epochs=nn_epochs,
             batch_size=64,
             dropout=0.0,
             weight_decay=1e-3,
@@ -239,7 +243,7 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
     dro_m = GroupDROTrainer(
         GroupDROConfig(
             mode="group_dro",
-            epochs=100,
+            epochs=nn_epochs,
             batch_size=64,
             use_amp=True,
             use_cosine_lr=False,
@@ -267,9 +271,10 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
             seed=0,
         ).to_dict(orient="records")
 
-    locked_ind_metrics = _eval_split(ok_te, "locked_IND")
-    unseen_country_metrics = _eval_split(ok_unseen, "unseen_countries")
-    forward_time_metrics = _eval_split(ok_fwd, "forward_time_2025")
+    val_metrics = _eval_split(ok_va, "dev_val")
+    locked_ind_metrics = [] if dev_only else _eval_split(ok_te, "locked_IND")
+    unseen_country_metrics = [] if dev_only else _eval_split(ok_unseen, "unseen_countries")
+    forward_time_metrics = [] if dev_only else _eval_split(ok_fwd, "forward_time_2025")
 
     coral_report = {}
     ref_tr_var = float(np.var(y_now[ok_tr], ddof=1)) if ok_tr.sum() >= 2 else 0.0
@@ -281,7 +286,7 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
         )
         coral_zero = CORALDomainAdapter(
             CORALConfig(
-                epochs=80,
+                epochs=min(80, nn_epochs),
                 batch_size=64,
                 lambda_coral=0.0,
                 use_amp=True,
@@ -293,7 +298,7 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
         ).fit(X[ok_tr], y_now[ok_tr], X[va], fnames)
         coral_on = CORALDomainAdapter(
             CORALConfig(
-                epochs=80,
+                epochs=min(80, nn_epochs),
                 batch_size=64,
                 lambda_coral=0.5,
                 use_amp=True,
@@ -328,19 +333,23 @@ def _train_single_gas_worker(payload: dict) -> tuple[str, dict]:
             "val_r2_before_coral": r2_score(y_now[ok_va], p_va_before) if val_var > 1e-12 * max(ref_tr_var, 1e-30) else float("nan"),
             "val_r2_after_coral": r2_score(y_now[ok_va], p_va_after) if val_var > 1e-12 * max(ref_tr_var, 1e-30) else float("nan"),
             "val_guard": guard,
-            "locked_ind_r2_before_coral": r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
-            "locked_ind_r2_after_coral": r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
+            "locked_ind_r2_before_coral": None if dev_only else r2_score(y_now[ok_te], coral_zero.predict(X[ok_te])),
+            "locked_ind_r2_after_coral": None if dev_only else r2_score(y_now[ok_te], coral_on.predict(X[ok_te])),
         }
 
-    pert = run_perturbation_suite(dro_m.predict, X[ok_te], y_now[ok_te], fnames, tile_ids[ok_te], days[ok_te])
-    jit_before = brightness_jitter_sensitivity(erm_m.predict, X[ok_te], fnames)
-    jit_after = brightness_jitter_sensitivity(dro_m.predict, X[ok_te], fnames)
+    eval_diag_m = ok_va if dev_only else ok_te
+    pert = run_perturbation_suite(dro_m.predict, X[eval_diag_m], y_now[eval_diag_m], fnames, tile_ids[eval_diag_m], days[eval_diag_m])
+    jit_before = brightness_jitter_sensitivity(erm_m.predict, X[eval_diag_m], fnames)
+    jit_after = brightness_jitter_sensitivity(dro_m.predict, X[eval_diag_m], fnames)
 
     return g_name, {
         "device_used": f"cuda:{dev_id}" if torch.cuda.is_available() else "cpu",
+        "mode": "dev_only" if dev_only else "full_eval",
+        "val_metrics": val_metrics,
         "locked_ind_metrics": locked_ind_metrics,
         "unseen_country_metrics": unseen_country_metrics,
         "forward_time_metrics": forward_time_metrics,
+        "final_test_results_blocked": dev_only,
         "brightness_jitter_before_rms": jit_before["max_rms_shift"],
         "brightness_jitter_after_rms": jit_after["max_rms_shift"],
         "perturbation_after_group_dro": pert.to_dict(orient="records"),
@@ -519,6 +528,8 @@ def run_plants_on_real_tiles(raw_tiles_or_count: list[dict] | int) -> dict:
 
 
 def run_cqr_worker(payload: dict) -> list[dict]:
+    if payload.get("dev_only", False):
+        return [{"status": "BLOCKED_IN_DEV_ONLY_MODE", "reason": "Final CQR test coverage requires held-out locked test split."}]
     os.environ["OMP_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
     X, Y_no2, fnames = payload["X"], payload["Y_no2"], payload["fnames"]
@@ -557,26 +568,44 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--locked-cache", action="append", default=[], help="Separate frozen IND/TN test cache directory.")
     ap.add_argument("--curve-dates", type=int, choices=[10, 30, 60], default=None, help="Filter nested learning-curve tier (10, 30, or 60 dates).")
     ap.add_argument("--ablate-methods", action="store_true", help="Run isolated per-method before/after ablations.")
+    ap.add_argument(
+        "--dev-only",
+        action="store_true",
+        help="Development-only mode: needs no IND data, strips held-out test countries, and blocks final test results.",
+    )
+    ap.add_argument("--nn-epochs", type=int, default=100, help="Training epochs for neural baselines/adapters.")
+    ap.add_argument("--out-dir", default=None, help="Output directory override (defaults to /kaggle/working or runs/kaggle_eval).")
+    ap.add_argument("--cpu-only", action="store_true", help="Force CPU execution without initializing CUDA.")
     args = ap.parse_args(argv)
 
     t0 = time.time()
-    out_dir = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.join(REPO_ROOT, "runs", "kaggle_eval")
+    out_dir = args.out_dir or ("/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.join(REPO_ROOT, "runs", "kaggle_eval"))
     os.makedirs(out_dir, exist_ok=True)
 
-    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    print(f"[GPU] CUDA={torch.cuda.is_available()} count={n_gpus}", flush=True)
+    if args.dev_only and args.locked_cache:
+        raise RuntimeError("--dev-only cannot be combined with --locked-cache (locked India must stay excluded).")
+
+    use_cuda = (not args.cpu_only) and torch.cuda.is_available()
+    n_gpus = torch.cuda.device_count() if use_cuda else 0
+    print(f"[GPU] CUDA={use_cuda} count={n_gpus} dev_only={args.dev_only}", flush=True)
     for gi in range(n_gpus):
         print(f"[GPU] cuda:{gi} -> {torch.cuda.get_device_name(gi)}", flush=True)
 
     data = load_decoupled_cache(
         out_dir=out_dir,
         extra_dirs=tuple(args.cache_dir),
-        locked_dirs=tuple(args.locked_cache),
+        locked_dirs=() if args.dev_only else tuple(args.locked_cache),
         curve_dates=args.curve_dates,
     )
     if data is None:
         print("[ERROR] No pre-extracted cache found (`subcells_5500m.npz` or `w_*.npz`); live COG downloads are disabled on GPU.", flush=True)
         return 1
+
+    if args.dev_only:
+        held_out = set(FIXED_LOCKED_TEST_COUNTRIES) | set(FIXED_UNSEEN_TEST_COUNTRIES)
+        dev_keep = ~np.isin(np.asarray(data["countries"], dtype=str), sorted(held_out))
+        for arr_k in ("X", "Y", "countries", "tile_ids", "lat", "lon", "days", "curve_tier"):
+            data[arr_k] = data[arr_k][dev_keep]
 
     # Strict Phase 0 splits: fixed pre-registered val, unseen-country, forward-time & locked IND/TN
     splits = build_split_assignments(
@@ -597,18 +626,18 @@ def main(argv: list[str] | None = None) -> int:
         data["countries"],
         lat=data["lat"],
         lon=data["lon"],
-        require_india=True,
-        require_tamil_nadu=True,
-        min_locked_test=1,
-        min_unseen_country_test=1,
-        min_forward_test=1,
+        require_india=(not args.dev_only),
+        require_tamil_nadu=(not args.dev_only),
+        min_locked_test=(0 if args.dev_only else 1),
+        min_unseen_country_test=(0 if args.dev_only else 1),
+        min_forward_test=(0 if args.dev_only else 1),
         min_val=4,
         min_train=12,
     )
     tr, va = splits["train"], splits["val"]
-    te = splits["locked_test"]
-    te_unseen = splits["unseen_country_test"]
-    te_forward = splits["forward_test"]
+    te = np.zeros_like(tr) if args.dev_only else splits["locked_test"]
+    te_unseen = np.zeros_like(tr) if args.dev_only else splits["unseen_country_test"]
+    te_forward = np.zeros_like(tr) if args.dev_only else splits["forward_test"]
 
     X, Y, days = data["X"], data["Y"], data["days"]
     fnames = data["feature_names"]
@@ -631,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
             "te_locked": te,
             "te_unseen": te_unseen,
             "te_forward": te_forward,
+            "dev_only": args.dev_only,
+            "nn_epochs": args.nn_epochs,
         }
         for g_idx, g_name in enumerate(GASES)
     ]
@@ -656,34 +687,60 @@ def main(argv: list[str] | None = None) -> int:
             "dev_m": (tr | va),
             "te": te,
             "device_id": 1 if n_gpus >= 2 else 0,
+            "dev_only": args.dev_only,
+            "nn_epochs": args.nn_epochs,
         }
     )
-    plume_res = run_plumes_on_cache(data["plume_npz"])
+    plume_res = {"status": "BLOCKED_IN_DEV_ONLY_MODE"} if args.dev_only else run_plumes_on_cache(data["plume_npz"])
     plant_res = run_plants_on_real_tiles(len(set(data["tile_ids"])))
+    learning_curve_dev = (
+        run_baseline_learning_curve(
+            X=X,
+            Y=Y,
+            days=days,
+            curve_tier=data["curve_tier"],
+            tile_ids=data["tile_ids"],
+            countries=data["countries"],
+            lat=data["lat"],
+            lon=data["lon"],
+            train_mask=tr,
+            eval_mask=va,
+            feature_names=fnames,
+            eval_split_name="val",
+            n_boot=300,
+            seed=0,
+        )
+        if args.dev_only
+        else {"status": "run_with_--dev-only_for_val_curve"}
+    )
 
     method_ablations = (
         run_isolated_method_ablations(
-            X, Y, days, data["tile_ids"], data["countries"], data["lat"], tr, va, te, fnames
+            X, Y, days, data["tile_ids"], data["countries"], data["lat"], tr, va, (va if args.dev_only else te), fnames
         )
         if args.ablate_methods
         else {"status": "not_run_pass_--ablate-methods"}
     )
 
     summary = {
+        "mode": "dev_only" if args.dev_only else "full_eval",
+        "final_test_results": "BLOCKED_IN_DEV_ONLY_MODE" if args.dev_only else "ENABLED",
         "runtime_sec": round(time.time() - t0, 1),
-        "cuda_devices": [torch.cuda.get_device_name(i) for i in range(n_gpus)] or ["cpu"],
+        "cuda_devices": ([torch.cuda.get_device_name(i) for i in range(n_gpus)] if use_cuda else []) or ["cpu"],
         "kaggle_inputs": data["inputs_info"],
         "n_subcells_5500m": int(len(X)),
         "n_tiles": int(len(set(data["tile_ids"]))),
-        "split_counts": {k: int(v.sum()) for k, v in splits.items() if k != "folds"},
+        "split_counts": {k: (0 if args.dev_only and k in ("locked_test", "unseen_country_test", "forward_test") else int(v.sum())) for k, v in splits.items() if k != "folds"},
         "gas_summaries": gas_summaries,
+        "dev_learning_curve": learning_curve_dev,
         "plumes_cmfsat": plume_res,
         "plants_flicker": plant_res,
         "cqr_no2_horizons": cqr_results,
         "isolated_method_ablations": method_ablations,
     }
 
-    with open(os.path.join(out_dir, "airq_kaggle_results.json"), "w", encoding="utf-8") as f:
+    out_name = "airq_dev_only_results.json" if args.dev_only else "airq_kaggle_results.json"
+    with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, default=str)
 
     print(json.dumps(summary, indent=2, default=str)[:4000], flush=True)

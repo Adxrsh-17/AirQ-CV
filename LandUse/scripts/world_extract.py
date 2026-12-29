@@ -166,30 +166,46 @@ def _exact_masked_pool_320(f, offset, out_hw=PX_):
         cnt_out[r0:r1] = np.add.reduceat(rc, c_starts, axis=1)
     return np.where(cnt_out > 0, num_out / np.maximum(cnt_out, 1.0), 0.0).astype(np.float32)
 
-def world_scene(it, l1, use_18_bands=True):
+def world_scene(it, l1, use_18_bands=True, parallel_bands=True, band_workers=6):
     import rasterio; from rasterio.enums import Resampling; from rasterio.io import MemoryFile
     l1_pairs = L1_BANDS_ALL if use_18_bands else (("T1", "B01"), ("T9", "B09"), ("T10", "B10"))
     wb_cols = WB18 if use_18_bands else WB
     X = np.zeros((len(wb_cols), PX_, PX_), np.uint16)
     with rasterio.open("/vsicurl/" + it["href"]["SCL"]) as f: scl = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.nearest); tr, crs = f.transform, f.crs
     l2_off = 1000 if it["base"] >= 4 and not it["offset"] else 0
-    for i, b in enumerate(L2):
+    j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix={urllib.parse.quote(l1[0] + 'GRANULE/')}&maxResults=400&fields=items(name)"))
+    nm = {n["name"][-7:-4]: n["name"] for n in j["items"] if n["name"].endswith(".jp2") and "IMG_DATA" in n["name"]}
+    l1_off = 1000 if int(l1[1]) >= 400 else 0
+
+    def _read_l2(item):
+        i, b = item
         with rasterio.open("/vsicurl/" + it["href"][b]) as f:
             if f.nodata is None:
-                X[i] = np.rint(_exact_masked_pool_320(f, l2_off, PX_)).astype(np.uint16)
+                arr = np.rint(_exact_masked_pool_320(f, l2_off, PX_)).astype(np.uint16)
             else:
                 x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
-                X[i] = np.where(x > 0, np.clip(x - l2_off, 1, 30000), 0)
-    j = json.loads(get(f"{GCS}storage/v1/b/{BK}/o?prefix={urllib.parse.quote(l1[0] + 'GRANULE/')}&maxResults=400&fields=items(name)")); nm = {n["name"][-7:-4]: n["name"] for n in j["items"] if n["name"].endswith(".jp2") and "IMG_DATA" in n["name"]}
-    l1_off = 1000 if int(l1[1]) >= 400 else 0
-    for off, (_, k) in enumerate(l1_pairs):
-        i = len(L2) + off
+                arr = np.where(x > 0, np.clip(x - l2_off, 1, 30000), 0).astype(np.uint16)
+        return i, arr
+
+    def _read_l1(item):
+        i, k = item
         with MemoryFile(get(GCS + BK + "/" + urllib.parse.quote(nm[k]))) as mf, mf.open() as f:
             if f.nodata is None:
-                X[i] = np.rint(_exact_masked_pool_320(f, l1_off, PX_)).astype(np.uint16)
+                arr = np.rint(_exact_masked_pool_320(f, l1_off, PX_)).astype(np.uint16)
             else:
                 x = f.read(1, out_shape=(PX_, PX_), resampling=Resampling.average).astype(np.float32)
-                X[i] = np.where(x > 0, np.clip(x - l1_off, 1, 30000), 0)
+                arr = np.where(x > 0, np.clip(x - l1_off, 1, 30000), 0).astype(np.uint16)
+        return i, arr
+
+    l2_jobs = list(enumerate(L2))
+    l1_jobs = [(len(L2) + off, k) for off, (_, k) in enumerate(l1_pairs)]
+    if parallel_bands and band_workers > 1:
+        with ThreadPoolExecutor(band_workers) as b_ex:
+            res_list = list(b_ex.map(_read_l2, l2_jobs)) + list(b_ex.map(_read_l1, l1_jobs))
+    else:
+        res_list = [_read_l2(it_) for it_ in l2_jobs] + [_read_l1(it_) for it_ in l1_jobs]
+    for i, arr in res_list:
+        X[i] = arr
     return X, scl.astype(np.uint8), tr, crs
 
 def world_tile(job):
