@@ -27,6 +27,7 @@ from worldnet.cv import (
     fit_eval_lightgbm_cv,
 )
 from worldnet.dataset import load_worldnet_dataset_from_tiles
+from worldnet.stage3_eval import run_stage3_dev_suite
 from worldnet.train_dev import evaluate_worldnet_dev_only
 
 
@@ -59,6 +60,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--run-curve", action="store_true", help="Also run nested 10/30/60 LightGBM learning curve.")
     p.add_argument("--step1-cpu", action="store_true", help="Run Step 1 CPU audit, 5-fold tile CV splits, and to_scale LightGBM only.")
     p.add_argument("--step2-gpu", action="store_true", help="Run Step 2 WorldNet Small 5-fold GPU ablations with checkpoints.")
+    p.add_argument("--stage3-gpu", action="store_true", help="Run Stage 3 (combined winner, Mix, CORAL, Split CQR, probes & curve).")
+    p.add_argument("--coral-weight", type=float, default=0.5, help="Deep CORAL weight for `narrow_no_land_coral` vs 0.0.")
+    p.add_argument("--max-cqr-rows", type=int, default=120_000)
+    p.add_argument("--cqr-epochs", type=int, default=25)
+    p.add_argument("--skip-cqr", action="store_true", help="Skip SplitCQRCalibrator neural fit inside Stage 3.")
+    p.add_argument("--skip-scale-curve", action="store_true", help="Skip 25/50/75/100% tile scaling curve inside Stage 3.")
     p.add_argument("--variants", nargs="+", default=None, help="Subset of Step 2 variant names (e.g., baseline).")
     p.add_argument("--skip-lgbm", action="store_true", help="Skip LightGBM inside Step 2 (e.g., during Stage 2a baseline check).")
     p.add_argument("--dev-only", action="store_true", default=True, help="Mandatory dev-only guard (excludes IND & unseen countries).")
@@ -172,6 +179,40 @@ def main(argv: list[str] | None = None) -> int:
         pd.DataFrame(step2_res["summary_table"]).to_csv(out_dir / "step2_gpu_ablations.csv", index=False)
         pd.DataFrame(step2_res["per_lead_table"]).to_csv(out_dir / "step2_gpu_per_lead.csv", index=False)
         print(f"[Step 2 GPU] Passed: {step2_res['passed_settings']} | Recommended: {step2_res['recommended_setup']}")
+        return 0
+
+    if args.stage3_gpu:
+        kfolds = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
+        s3 = run_stage3_dev_suite(
+            ds=ds,
+            kfolds=kfolds,
+            out_dir=out_dir,
+            epochs=args.step2_epochs,
+            patience=args.step2_patience,
+            coral_weight=args.coral_weight,
+            max_lgbm_rows=args.max_lgbm_rows,
+            lgbm_estimators=args.lgbm_estimators,
+            max_cqr_rows=args.max_cqr_rows,
+            cqr_epochs=args.cqr_epochs,
+            n_boot=args.n_boot,
+            seed=2026,
+            cpu_only=args.cpu_only,
+            run_split_cqr=(not args.skip_cqr),
+            run_scale_curve=(not args.skip_scale_curve),
+        )
+        (out_dir / "stage3_dev_results.json").write_text(json.dumps(s3, indent=2), encoding="utf-8")
+        pd.DataFrame(s3["summary_table"]).to_csv(out_dir / "stage3_summary.csv", index=False)
+        pd.DataFrame(s3["per_lead_table"]).to_csv(out_dir / "stage3_per_lead.csv", index=False)
+        pd.DataFrame(s3["cqr_coverage_table"]).to_csv(out_dir / "stage3_cqr_coverage.csv", index=False)
+        pd.DataFrame(s3["coral_region_rows"]).to_csv(out_dir / "stage3_coral_regions.csv", index=False)
+        pd.DataFrame(s3["shortcut_probes"]).to_csv(out_dir / "stage3_shortcut_probes.csv", index=False)
+        pd.DataFrame(s3["within_vs_cross_place"]).to_csv(out_dir / "stage3_within_vs_cross.csv", index=False)
+        pd.DataFrame(s3["train_tile_scaling_curve"]).to_csv(out_dir / "stage3_scale_curve.csv", index=False)
+        print(
+            f"[Stage 3] GPU-h={s3['actual_device_gpu_hours']} | "
+            f"adopt_coral={s3['coral_evaluation']['overall_adopt_coral']} | "
+            f"rows: summary={len(s3['summary_table'])}, cqr={len(s3['cqr_coverage_table'])}"
+        )
         return 0
 
     result = evaluate_worldnet_dev_only(

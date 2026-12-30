@@ -25,8 +25,10 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
+from domain_adapt.coral import coral_loss
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
 from worldnet.architecture import (
+    BLUE_BAND_INDICES,
     GASES,
     HORIZONS_DAYS,
     LAND_BAND_INDICES,
@@ -197,6 +199,16 @@ def _seed_input_checkpoints(ckpt_dir: Path) -> int:
     return copied
 
 
+def _extract_valid_v_cells(v_map: torch.Tensor, clear_mask: torch.Tensor, max_cells: int = 1024) -> torch.Tensor:
+    """Gather `(N_valid, C)` cell feature vectors where `clear > 0` for fp32 CORAL covariance."""
+    ok = clear_mask[:, 0] > 0.0
+    feats = v_map.permute(0, 2, 3, 1)[ok]
+    if len(feats) > max_cells:
+        step = max(1, len(feats) // max_cells)
+        feats = feats[::step][:max_cells]
+    return feats
+
+
 def _run_one_fold_variant(
     ds: dict[str, Any],
     fold_info: dict[str, Any],
@@ -252,6 +264,7 @@ def _run_one_fold_variant(
     global_step = 0
     use_hist = bool(variant["use_history"])
     lw = float(variant["land_loss_weight"])
+    coral_w = float(variant.get("coral_weight", 0.0))
     history: list[dict[str, float]] = []
 
     for ep in range(epochs):
@@ -270,9 +283,28 @@ def _run_one_fold_variant(
                     for sc, hpc in zip(np.array_split(sub, chunks), np.array_split(hp, chunks)):
                         b_raw, y_t = build_batch(ds, sc, st_full, dev, train=True, rng=rng, hide_past=hpc)
                         b_in, _ = _slice_batch_bands(b_raw, st_full, shared_15)
+                        t_sub = (
+                            rng.choice(va_idx, size=min(len(sc), len(va_idx)), replace=False)
+                            if (coral_w > 0.0 and len(va_idx) > 0)
+                            else None
+                        )
+                        if t_sub is not None:
+                            hp_t = np.ones(len(t_sub), dtype=bool) if not use_hist else None
+                            b_t_raw, _unused_y = build_batch(ds, t_sub, st_full, dev, train=False, hide_past=hp_t)
+                            b_t_in, _ = _slice_batch_bands(b_t_raw, st_full, shared_15)
                         with torch.amp.autocast("cuda", enabled=amp_enabled):
-                            out = model(b_in)
+                            if t_sub is not None:
+                                out, v_s = model(b_in, return_v=True)
+                                _, v_t = model.encode_branches(b_t_in)
+                            else:
+                                out = model(b_in)
+                                v_s = v_t = None
                             loss, _ = worldnet_loss(out, y_t, b_in, st_loss, land_loss_weight=lw)
+                            if coral_w > 0.0 and v_s is not None and v_t is not None:
+                                fs = _extract_valid_v_cells(v_s, b_in["clear"])
+                                ft = _extract_valid_v_cells(v_t, b_t_in["clear"])
+                                if len(fs) >= 8 and len(ft) >= 8:
+                                    loss = loss + coral_w * coral_loss(fs.float(), ft.float(), ridge=1e-4)
                             loss_s = loss / float(chunks)
                         if scaler is not None:
                             scaler.scale(loss_s).backward()
@@ -341,21 +373,19 @@ def _run_one_fold_variant(
             best_ep = ep + 1
 
     avg.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
-    avg.eval()
-    pred_scaled = np.empty((len(va_idx), 6, 3, 20, 20), dtype=np.float32)
-    with torch.no_grad():
-        for start in range(0, len(va_idx), max(bs, 24)):
-            end = min(len(va_idx), start + max(bs, 24))
-            sub = va_idx[start:end]
-            hp = np.ones(len(sub), dtype=bool) if not use_hist else None
-            b_raw, _ = build_batch(ds, sub, st_full, dev, train=False, hide_past=hp)
-            b_in, _ = _slice_batch_bands(b_raw, st_full, shared_15)
-            out_va = avg(b_in)[1].float()
-            pred_scaled[start:end] = (out_va * st_loss["ys"] + st_loss["ym"]).clamp(-12.0, 12.0).cpu().numpy()
-
-    valid_va = ds["C"][va_idx] > 0
-    pred_scal_cells = np.moveaxis(pred_scaled, (1, 2), (-2, -1))[valid_va]
-    pred_phys_cells = from_scale(pred_scal_cells).astype(np.float32)
+    pred_phys_cells, pred_scal_cells, sigma_scal_cells = predict_fold_cells(
+        ds=ds,
+        tr_idx=tr_idx,
+        eval_idx=va_idx,
+        state_dict=best_state,
+        variant=variant,
+        device=str(dev),
+        batch_size=max(bs, 24),
+        probe="total",
+        seed=seed + f,
+        st_full=st_full,
+        loaded_model=avg,
+    )
     result = {
         "completed": True,
         "variant": vname,
@@ -366,11 +396,112 @@ def _run_one_fold_variant(
         "history": history,
         "pred_phys_cells": pred_phys_cells,
         "pred_scal_cells": pred_scal_cells,
+        "pred_sigma_scal_cells": sigma_scal_cells,
         "state_dict": best_state,
     }
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     torch.save(result, ckpt_path)
     return result
+
+
+def predict_fold_cells(
+    ds: dict[str, Any],
+    tr_idx: np.ndarray,
+    eval_idx: np.ndarray,
+    state_dict: dict[str, torch.Tensor],
+    variant: dict[str, Any],
+    device: str = "cpu",
+    batch_size: int = 24,
+    probe: str = "total",
+    seed: int = 2026,
+    st_full: dict[str, torch.Tensor] | None = None,
+    loaded_model: WorldNet | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Predict cell-level `(pred_phys, pred_scal, sigma_scal)` over `eval_idx[C > 0]` for any fold
+    `state_dict`, supporting shortcut/spectral probes (`total`, `land_only`, `no_past_images`,
+    `other_date`, `blue_other_date`, `other_place`, `no_sun`).
+    """
+    dev = torch.device(device)
+    shared_15 = bool(variant.get("shared_15_only", False))
+    use_hist = bool(variant.get("use_history", True))
+    if st_full is None:
+        st_full = compute_train_stats(ds, tr_idx, dev)
+    dummy = {k: torch.empty(1, 36 if k == "F" else 18) for k in ("x", "cell", "S", "Hm", "Hs", "Hd", "F")}
+    _, st_loss = _slice_batch_bands(dummy, st_full, shared_15)
+
+    if loaded_model is None:
+        n_b = 15 if shared_15 else N_BANDS_18
+        n_f = 30 if shared_15 else 36
+        model = WorldNet(n_bands=n_b, land_idx=LAND_BAND_INDICES, n_fine_full=n_f, n_fine_land=18, widths=variant["widths"]).to(dev)
+        model.load_state_dict({k: v.to(dev) for k, v in state_dict.items()})
+    else:
+        model = loaded_model
+    model.eval()
+
+    n_ev = len(eval_idx)
+    rng = np.random.default_rng(seed + 777)
+    places = ds["place"][eval_idx]
+    perm_same = eval_idx.copy()
+    perm_other_place = rng.permutation(eval_idx)
+    if probe in ("other_date", "blue_other_date"):
+        for p_u in np.unique(places):
+            pos = np.where(places == p_u)[0]
+            if len(pos) > 1:
+                for i_pos in pos:
+                    cand = pos[pos != i_pos]
+                    perm_same[i_pos] = eval_idx[int(rng.choice(cand))]
+    elif probe == "other_place" and len(np.unique(places)) > 1:
+        for i in range(n_ev):
+            if ds["place"][perm_other_place[i]] == places[i]:
+                cand = np.where(places != places[i])[0]
+                if len(cand) > 0:
+                    perm_other_place[i] = eval_idx[int(rng.choice(cand))]
+
+    pred_scaled = np.empty((n_ev, 6, 3, 20, 20), dtype=np.float32)
+    sigma_scaled = np.empty((n_ev, 6, 3, 20, 20), dtype=np.float32)
+    blue_idx = [b for b in BLUE_BAND_INDICES if b < (15 if shared_15 else N_BANDS_18)]
+
+    with torch.no_grad():
+        for start in range(0, n_ev, batch_size):
+            end = min(n_ev, start + batch_size)
+            sub = eval_idx[start:end]
+            hp = np.ones(len(sub), dtype=bool) if ((not use_hist) or probe == "no_past_images") else None
+            b_raw, _ = build_batch(ds, sub, st_full, dev, train=False, hide_past=hp)
+            b_in, _ = _slice_batch_bands(b_raw, st_full, shared_15)
+
+            if probe == "other_date":
+                b_sw_raw, _ = build_batch(ds, perm_same[start:end], st_full, dev, train=False, hide_past=hp)
+                b_sw, _ = _slice_batch_bands(b_sw_raw, st_full, shared_15)
+                b_in = {k: (b_sw[k] if k in ("x", "m", "cell", "S", "clear", "wt") else b_in[k]) for k in b_in}
+                b_in["Hd"] = (b_in["cell"] - b_in["Hm"]).clamp(-8.0, 8.0) * b_in["hok"] * (b_in["clear"] > 0).float()
+            elif probe == "blue_other_date":
+                b_sw_raw, _ = build_batch(ds, perm_same[start:end], st_full, dev, train=False, hide_past=hp)
+                b_sw, _ = _slice_batch_bands(b_sw_raw, st_full, shared_15)
+                b_in = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in b_in.items()}
+                for key in ("x", "cell", "S", "Hm", "Hs"):
+                    b_in[key][:, blue_idx] = b_sw[key][:, blue_idx]
+                b_in["Hd"] = (b_in["cell"] - b_in["Hm"]).clamp(-8.0, 8.0) * b_in["hok"] * (b_in["clear"] > 0).float()
+            elif probe == "other_place":
+                b_pl_raw, _ = build_batch(ds, perm_other_place[start:end], st_full, dev, train=False, hide_past=hp)
+                b_pl, _ = _slice_batch_bands(b_pl_raw, st_full, shared_15)
+                b_pl["sun"] = b_in["sun"]
+                b_in = b_pl
+            elif probe == "no_sun":
+                b_in = dict(b_in)
+                b_in["sun"] = torch.zeros_like(b_in["sun"])
+
+            y_land, y_total, lv = model(b_in)
+            out_va = y_land.float() if probe == "land_only" else y_total.float()
+            pred_scaled[start:end] = (out_va * st_loss["ys"] + st_loss["ym"]).clamp(-12.0, 12.0).cpu().numpy()
+            sig_norm = torch.exp(0.5 * lv.float().clamp(-6.0, 4.0))
+            sigma_scaled[start:end] = (sig_norm * st_loss["ys"]).cpu().numpy()
+
+    valid_va = ds["C"][eval_idx] > 0
+    pred_scal_cells = np.moveaxis(pred_scaled, (1, 2), (-2, -1))[valid_va]
+    sigma_scal_cells = np.moveaxis(sigma_scaled, (1, 2), (-2, -1))[valid_va]
+    pred_phys_cells = from_scale(pred_scal_cells).astype(np.float32)
+    return pred_phys_cells, pred_scal_cells, sigma_scal_cells
 
 
 def run_step2_ablations(

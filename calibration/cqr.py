@@ -117,6 +117,7 @@ class QuantileTrainerConfig:
     early_stopping: bool = False
     eval_interval: int = 5
     patience: int = 15
+    already_log_scaled: bool = False
     seed: int = 0
 
 
@@ -144,7 +145,7 @@ class SplitCQRCalibrator:
 
     def _preprocess(self, X: np.ndarray, fit_stats: bool = False) -> np.ndarray:
         Xf = np.nan_to_num(np.asarray(X, dtype=np.float32), nan=0.0).copy()
-        if self.spectral_cols_:
+        if self.spectral_cols_ and not self.config.already_log_scaled:
             Xf[:, self.spectral_cols_] = np.log(np.maximum(Xf[:, self.spectral_cols_], 1e-4))
         if fit_stats:
             self._mu = Xf.mean(axis=0, keepdims=True)

@@ -169,9 +169,8 @@ class WorldNet(nn.Module):
         self.hl = _head(w2)
         self.hf = _head(2 * w2)
 
-    def forward(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sun = b["sun"][:, :, None, None].expand(-1, -1, 20, 20)
-
+    def encode_branches(self, b: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(u_land, v_full)` 20x20 feature maps without head projections."""
         def _cell_feats(idx: Sequence[int]) -> list[torch.Tensor]:
             idx_l = list(idx)
             return [b[k][:, idx_l] for k in ("cell", "S", "Hm", "Hs", "Hd")] + [b["hok"], b["clear"]]
@@ -181,13 +180,23 @@ class WorldNet(nn.Module):
 
         u = self.land(b["x"][:, list(self.land_idx)], b["m"], c_land)
         v = self.full(b["x"], b["m"], c_full)
+        return u, v
+
+    def forward(
+        self,
+        b: dict[str, torch.Tensor],
+        return_v: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+        sun = b["sun"][:, :, None, None].expand(-1, -1, 20, 20)
+        u, v = self.encode_branches(b)
 
         land_out = self.hl(torch.cat([u, sun], 1)).view(-1, 2, 6, 3, 20, 20)
         rest_out = self.hf(torch.cat([u.detach(), v, sun], 1)).view(-1, 2, 6, 3, 20, 20)
         y_land = land_out[:, 0]
         y_total = y_land.detach() + rest_out[:, 0]
         log_var = rest_out[:, 1]
-        return y_land, y_total, log_var
+        out = (y_land, y_total, log_var)
+        return (out, v) if return_v else out
 
 
 def worldnet_loss(
