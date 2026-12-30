@@ -228,16 +228,26 @@ def test_step1_cv_provenance_collision_and_step2_checkpoint_smoke(tmp_path: Path
         if fold_r["min_early_to_val_km"] is not None:
             assert fold_r["min_early_to_val_km"] >= 250.0
 
-    # Verify Step 2 runner with checkpoint saving on baseline + 15_shared_bands (all 5 folds)
+    # Verify Step 2 runner: 8 independent variants defined, 6-lead mean R2 keep/reject, LightGBM included, checkpoints resume
+    assert [v["name"] for v in STEP2_VARIANTS] == [
+        "baseline", "lr_3e4", "batch_64", "wd_01", "narrow_24_48_96", "no_land_loss", "no_history_inputs", "shared_15_bands"
+    ]
     ds = load_worldnet_dataset_from_tiles([str(s0), str(s1)], exclude_countries=("IND",))
     kf = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
-    test_vars = [STEP2_VARIANTS[0], STEP2_VARIANTS[5]]
-    s2_res = run_step2_ablations(ds, kf, out_dir=out_dir, variants=test_vars, epochs=1, patience=2, n_boot=20, cpu_only=True)
-    assert len(s2_res["runs"]) == 2
-    assert all(r["status"] == "OK" for r in s2_res["runs"])
-    assert (out_dir / "checkpoints_step2" / "shared_15_bands_fold0.pt").exists()
-    # Also verify Step 2 single-fold no_land_loss and no_history_inputs complete & save checkpoints
-    s2_extra = run_step2_ablations(
-        ds, {"folds": [kf["folds"][0]]}, out_dir=out_dir, variants=[STEP2_VARIANTS[3], STEP2_VARIANTS[4]], epochs=1, patience=2, n_boot=10, cpu_only=True
+    s2_res = run_step2_ablations(
+        ds, kf, out_dir=out_dir, variants=[STEP2_VARIANTS[0], STEP2_VARIANTS[7]],
+        epochs=1, patience=2, lgbm_estimators=10, n_boot=20, cpu_only=True, include_lightgbm=True,
     )
-    assert all(r["status"] == "OK" for r in s2_extra["runs"])
+    models_seen = [r["model"] for r in s2_res["summary_table"]]
+    assert models_seen == ["baseline", "shared_15_bands", "lightgbm_toscale_reg"]
+    assert all(r["status"].startswith("OK") for r in s2_res["summary_table"])
+    assert (out_dir / "checkpoints_step2" / "baseline_fold0.pt").exists()
+    assert (out_dir / "checkpoints_step2" / "shared_15_bands_fold0.pt").exists()
+    assert len(s2_res["per_lead_table"]) == 3 * 3 * 6  # 3 models x 3 gases x 6 leads
+    # Also verify single-fold no_land_loss, no_history_inputs, and batch_64 run & save checkpoints cleanly
+    s2_extra = run_step2_ablations(
+        ds, {"folds": [kf["folds"][0]]}, out_dir=out_dir,
+        variants=[STEP2_VARIANTS[0], STEP2_VARIANTS[2], STEP2_VARIANTS[5], STEP2_VARIANTS[6]],
+        epochs=1, patience=2, n_boot=10, cpu_only=True, include_lightgbm=False,
+    )
+    assert all(r["status"] == "OK" for r in s2_extra["summary_table"])

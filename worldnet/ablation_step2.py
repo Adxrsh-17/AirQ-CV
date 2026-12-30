@@ -1,38 +1,56 @@
 """
-Step 2 (GPU, run only after Step 1 approval): Controlled `WorldNet Small` ablations
-across the fixed 5 folds by tile (`250 km` buffer, early stopping strictly on inner
-training-fold tiles, never the scoring fold).
+Step 2 (GPU, approved on 2x T4): Controlled `WorldNet Small` ablations (`8` runs + `LightGBM`
+reference row) across the fixed 5 folds by tile (`250 km` buffer, early stopping strictly on
+inner training-fold tiles, never the scoring fold).
 
-Variants:
+Variants (all independent single-change ablations vs `baseline`; no combined settings yet):
   1. `baseline`:           widths=(32, 64, 128), lr=1e-3, batch=16, wd=0.05, 18 bands, land_loss=0.5, history=True
-  2. `lr3e4_b64_wd01`:     widths=(32, 64, 128), lr=3e-4, batch=64, wd=0.10
-  3. `narrow_24_48_96`:    widths=(24, 48, 96),  lr=1e-3, batch=16, wd=0.05
-  4. `no_land_loss`:       land_loss_weight=0.0
-  5. `no_history_inputs`:  always hide Hm/Hs/Hd (`hide_past=True` in train & eval)
-  6. `shared_15_bands`:    Friend's 15 shared bands [B1..B12, T1, T9, T10] (drop T2, T3, T4)
+  2. `lr_3e4`:             lr=3e-4
+  3. `batch_64`:           batch_size=64
+  4. `wd_01`:              weight_decay=0.1
+  5. `narrow_24_48_96`:    widths=(24, 48, 96)
+  6. `no_land_loss`:       land_loss_weight=0.0
+  7. `no_history_inputs`:  Hm/Hs/Hd hidden in train & eval
+  8. `shared_15_bands`:    Friend's 15 shared bands [B1..B12, T1, T9, T10] (drop T2, T3, T4)
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import glob
+import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Sequence
 import numpy as np
 import torch
 
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
-from worldnet.architecture import GASES, HORIZONS_DAYS, LAND_BAND_INDICES, N_BANDS_18, SMALL_WIDTHS, WorldNet, from_scale, to_scale, worldnet_loss
+from worldnet.architecture import (
+    GASES,
+    HORIZONS_DAYS,
+    LAND_BAND_INDICES,
+    N_BANDS_18,
+    SMALL_WIDTHS,
+    WorldNet,
+    from_scale,
+    to_scale,
+    worldnet_loss,
+)
+from worldnet.cv import fit_eval_lightgbm_cv
 from worldnet.dataset import build_batch, compute_train_stats
 
 SHARED_15_BAND_INDICES: tuple[int, ...] = tuple(range(15))
 SHARED_15_FINE_INDICES: tuple[int, ...] = tuple(range(18)) + tuple(18 + i for i in range(6)) + tuple(27 + i for i in range(6))
 
 STEP2_KEEP_REJECT_RULE: dict[str, Any] = {
+    "evaluated_metric": "mean_R2_across_all_6_leads (0, 5, 15, 30, 60, 120 d)",
     "description": (
-        "KEEP variant iff: (1) all 5 folds complete cleanly without failure, "
-        "(2) either NO2 or CO improves across paired whole-tile evaluation vs baseline "
-        "(paired 95% tile-CI lower bound > 0 OR gain >= +0.015 in >= 4/5 folds), AND "
-        "(3) no clear regression on any gas (delta_R2 >= -0.02 and lower 95% tile-CI >= -0.05 at Lead 0)."
+        "KEEP variant iff: (1) all 5 folds complete without failure/NaN, "
+        "(2) 6-lead mean R2 improves for NO2 or CO paired by whole tile vs baseline "
+        "(95% tile-CI lower bound > 0 OR gain >= +0.015 in >= 4/5 folds), AND "
+        "(3) no clear regression on any gas across 6-lead mean R2 "
+        "(delta_R2 >= -0.02 and 95% tile-CI lower bound >= -0.05)."
     ),
     "min_gain_if_not_95ci": 0.015,
     "min_positive_folds": 4,
@@ -41,7 +59,9 @@ STEP2_KEEP_REJECT_RULE: dict[str, Any] = {
 
 STEP2_VARIANTS: list[dict[str, Any]] = [
     {"name": "baseline", "widths": SMALL_WIDTHS, "lr": 1e-3, "batch_size": 16, "weight_decay": 0.05, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
-    {"name": "lr3e4_b64_wd01", "widths": SMALL_WIDTHS, "lr": 3e-4, "batch_size": 64, "weight_decay": 0.10, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
+    {"name": "lr_3e4", "widths": SMALL_WIDTHS, "lr": 3e-4, "batch_size": 16, "weight_decay": 0.05, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
+    {"name": "batch_64", "widths": SMALL_WIDTHS, "lr": 1e-3, "batch_size": 64, "weight_decay": 0.05, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
+    {"name": "wd_01", "widths": SMALL_WIDTHS, "lr": 1e-3, "batch_size": 16, "weight_decay": 0.10, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
     {"name": "narrow_24_48_96", "widths": (24, 48, 96), "lr": 1e-3, "batch_size": 16, "weight_decay": 0.05, "land_loss_weight": 0.5, "use_history": True, "shared_15_only": False},
     {"name": "no_land_loss", "widths": SMALL_WIDTHS, "lr": 1e-3, "batch_size": 16, "weight_decay": 0.05, "land_loss_weight": 0.0, "use_history": True, "shared_15_only": False},
     {"name": "no_history_inputs", "widths": SMALL_WIDTHS, "lr": 1e-3, "batch_size": 16, "weight_decay": 0.05, "land_loss_weight": 0.5, "use_history": False, "shared_15_only": False},
@@ -69,7 +89,84 @@ def estimate_step2_gpu_hours(
     }
 
 
-def _slice_batch_bands(b: dict[str, torch.Tensor], st: dict[str, torch.Tensor], shared_15_only: bool) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+def paired_tile_bootstrap_mean6(
+    y_true_6: np.ndarray,
+    y_model_6: np.ndarray,
+    y_ref_6: np.ndarray,
+    tile_ids: np.ndarray,
+    n_boot: int = 500,
+    seed: int = 2026,
+) -> dict[str, float]:
+    """
+    Compute mean R2 across all 6 leads (`0, 5, 15, 30, 60, 120` d) for `model` and `ref`,
+    plus paired 95% CIs on `mean_R2_model - mean_R2_ref` by resampling whole `tile_ids`.
+    """
+    u_tiles, inv = np.unique(np.asarray(tile_ids), return_inverse=True)
+    n_tiles = len(u_tiles)
+    n_leads = y_true_6.shape[1]
+
+    em = np.zeros((n_leads, n_tiles), dtype=np.float64)
+    er = np.zeros((n_leads, n_tiles), dtype=np.float64)
+    sy = np.zeros((n_leads, n_tiles), dtype=np.float64)
+    sy2 = np.zeros((n_leads, n_tiles), dtype=np.float64)
+    cnt = np.zeros((n_leads, n_tiles), dtype=np.float64)
+
+    r2_m_leads, r2_r_leads = [], []
+    for k in range(n_leads):
+        yt, ym, yr = y_true_6[:, k].astype(np.float64), y_model_6[:, k].astype(np.float64), y_ref_6[:, k].astype(np.float64)
+        ok = np.isfinite(yt) & np.isfinite(ym) & np.isfinite(yr)
+        if not ok.any():
+            r2_m_leads.append(float("nan"))
+            r2_r_leads.append(float("nan"))
+            continue
+        iv = inv[ok]
+        em[k] = np.bincount(iv, (yt[ok] - ym[ok]) ** 2, minlength=n_tiles)
+        er[k] = np.bincount(iv, (yt[ok] - yr[ok]) ** 2, minlength=n_tiles)
+        sy[k] = np.bincount(iv, yt[ok], minlength=n_tiles)
+        sy2[k] = np.bincount(iv, yt[ok] ** 2, minlength=n_tiles)
+        cnt[k] = np.bincount(iv, minlength=n_tiles)
+
+        tot_n = max(float(cnt[k].sum()), 1.0)
+        sst = max(float(sy2[k].sum() - (sy[k].sum() ** 2) / tot_n), 1e-18)
+        r2_m_leads.append(float(1.0 - em[k].sum() / sst))
+        r2_r_leads.append(float(1.0 - er[k].sum() / sst))
+
+    mean_m = float(np.nanmean(r2_m_leads))
+    mean_r = float(np.nanmean(r2_r_leads))
+    delta_pt = float(mean_m - mean_r)
+
+    if n_tiles < 2:
+        return {"mean_r2": mean_m, "ref_mean_r2": mean_r, "delta_mean_r2": delta_pt, "delta_lo": delta_pt, "delta_hi": delta_pt}
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n_tiles, size=(n_boot, n_tiles))  # (B, n_tiles)
+    deltas_b = []
+    for k in range(n_leads):
+        if cnt[k].sum() == 0:
+            continue
+        em_b = em[k][idx].sum(axis=1)
+        er_b = er[k][idx].sum(axis=1)
+        sy_b = sy[k][idx].sum(axis=1)
+        sy2_b = sy2[k][idx].sum(axis=1)
+        n_b = np.maximum(cnt[k][idx].sum(axis=1), 1.0)
+        sst_b = np.maximum(sy2_b - (sy_b ** 2) / n_b, 1e-18)
+        deltas_b.append((er_b - em_b) / sst_b)
+
+    delta_mean_b = np.mean(np.stack(deltas_b, axis=0), axis=0)
+    return {
+        "mean_r2": mean_m,
+        "ref_mean_r2": mean_r,
+        "delta_mean_r2": delta_pt,
+        "delta_lo": float(np.percentile(delta_mean_b, 2.5)),
+        "delta_hi": float(np.percentile(delta_mean_b, 97.5)),
+    }
+
+
+def _slice_batch_bands(
+    b: dict[str, torch.Tensor],
+    st: dict[str, torch.Tensor],
+    shared_15_only: bool,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     if not shared_15_only:
         return b, st
     idx15 = list(SHARED_15_BAND_INDICES)
@@ -84,6 +181,20 @@ def _slice_batch_bands(b: dict[str, torch.Tensor], st: dict[str, torch.Tensor], 
     st_sub["fm"] = st["fm"][:, f30]
     st_sub["fs"] = st["fs"][:, f30]
     return b_sub, st_sub
+
+
+def _seed_input_checkpoints(ckpt_dir: Path) -> int:
+    """Copy any pre-existing fold checkpoints from `/kaggle/input/**/checkpoints_step2/*.pt` into `ckpt_dir`."""
+    copied = 0
+    if not os.path.isdir("/kaggle/input"):
+        return 0
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    for fp in sorted(glob.glob("/kaggle/input/**/checkpoints_step2/*.pt", recursive=True)):
+        dst = ckpt_dir / os.path.basename(fp)
+        if not dst.exists():
+            shutil.copy2(fp, dst)
+            copied += 1
+    return copied
 
 
 def _run_one_fold_variant(
@@ -124,7 +235,8 @@ def _run_one_fold_variant(
     avg.eval()
 
     st_full = compute_train_stats(ds, tr_idx, dev)
-    _, st_loss = _slice_batch_bands({"x": torch.empty(1, 18), "cell": torch.empty(1, 18), "S": torch.empty(1, 18), "Hm": torch.empty(1, 18), "Hs": torch.empty(1, 18), "Hd": torch.empty(1, 18), "F": torch.empty(1, 36)}, st_full, shared_15)
+    dummy = {k: torch.empty(1, 36 if k == "F" else 18) for k in ("x", "cell", "S", "Hm", "Hs", "Hd", "F")}
+    _, st_loss = _slice_batch_bands(dummy, st_full, shared_15)
 
     bs = int(variant["batch_size"])
     opt = torch.optim.AdamW(model.parameters(), lr=float(variant["lr"]), weight_decay=float(variant["weight_decay"]))
@@ -140,11 +252,14 @@ def _run_one_fold_variant(
     global_step = 0
     use_hist = bool(variant["use_history"])
     lw = float(variant["land_loss_weight"])
+    history: list[dict[str, float]] = []
 
     for ep in range(epochs):
         model.train()
         rng = np.random.default_rng(seed + 1000 * f + 37 * ep)
         perm = rng.permutation(tr_idx)
+        ep_loss, n_b_ep = 0.0, 0
+
         for start in range(0, len(perm), bs):
             sub = perm[start : start + bs]
             hp = np.ones(len(sub), dtype=bool) if not use_hist else (rng.random(len(sub)) < 0.30)
@@ -163,6 +278,7 @@ def _run_one_fold_variant(
                             scaler.scale(loss_s).backward()
                         else:
                             loss_s.backward()
+                        ep_loss += float(loss.detach().cpu()) / float(chunks)
                     break
                 except torch.cuda.OutOfMemoryError:
                     opt.zero_grad(set_to_none=True)
@@ -180,6 +296,7 @@ def _run_one_fold_variant(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                 opt.step()
             sched.step()
+            n_b_ep += 1
             global_step += 1
             decay = min(0.995, float(global_step) / float(global_step + 10))
             with torch.no_grad():
@@ -188,7 +305,10 @@ def _run_one_fold_variant(
                 for b_a, b_s in zip(avg.buffers(), model.buffers()):
                     b_a.data.copy_(b_s.data)
 
-        # Evaluate early-stopping strictly on fold's inner early_stop tiles (NEVER val_idx)
+        tr_loss_ep = ep_loss / max(1, n_b_ep)
+        if not np.isfinite(tr_loss_ep):
+            raise RuntimeError(f"Non-finite training loss at epoch {ep + 1}: {tr_loss_ep}")
+
         es_mse = float("nan")
         if len(es_idx) > 0:
             avg.eval()
@@ -205,6 +325,7 @@ def _run_one_fold_variant(
                     s_val += float(mv.cpu()) * len(sub)
                     n_val += len(sub)
             es_mse = s_val / max(1, n_val)
+            history.append({"epoch": ep + 1, "train_loss": round(tr_loss_ep, 4), "early_stop_norm_mse": round(es_mse, 4)})
             if es_mse < best_es_mse - 1e-4:
                 best_es_mse = es_mse
                 best_state = {k: v.detach().cpu() for k, v in avg.state_dict().items()}
@@ -215,10 +336,10 @@ def _run_one_fold_variant(
                 if no_improve >= patience:
                     break
         else:
+            history.append({"epoch": ep + 1, "train_loss": round(tr_loss_ep, 4), "early_stop_norm_mse": None})
             best_state = {k: v.detach().cpu() for k, v in avg.state_dict().items()}
             best_ep = ep + 1
 
-    # Predict OOF on scoring fold `val_idx` using `best_state`
     avg.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     avg.eval()
     pred_scaled = np.empty((len(va_idx), 6, 3, 20, 20), dtype=np.float32)
@@ -242,6 +363,7 @@ def _run_one_fold_variant(
         "best_epoch": int(best_ep),
         "best_early_stop_norm_mse": float(best_es_mse),
         "elapsed_s": round(time.perf_counter() - t0, 2),
+        "history": history,
         "pred_phys_cells": pred_phys_cells,
         "pred_scal_cells": pred_scal_cells,
         "state_dict": best_state,
@@ -258,13 +380,28 @@ def run_step2_ablations(
     variants: Sequence[dict[str, Any]] = STEP2_VARIANTS,
     epochs: int = 30,
     patience: int = 6,
+    max_lgbm_rows: int = 300_000,
+    lgbm_estimators: int = 250,
     n_boot: int = 500,
     seed: int = 2026,
     cpu_only: bool = False,
+    include_lightgbm: bool = True,
 ) -> dict[str, Any]:
-    """Run all Step 2 `WorldNet Small` ablations across 5 folds with paired-by-tile keep/reject verdicts."""
-    ckpt_dir = Path(out_dir) / "checkpoints_step2"
+    """
+    Run Step 2 `WorldNet Small` ablations + regularized `LightGBM` across the exact same
+    5 fixed dev tile folds, applying Keep/Reject on the **6-lead mean R2** (paired by tile)
+    while also reporting every individual lead (`0, 5, 15, 30, 60, 120` d) in BOTH physical
+    and `to_scale` spaces.
+    """
+    out_path = Path(out_dir)
+    ckpt_dir = out_path / "checkpoints_step2"
+    n_seeded = _seed_input_checkpoints(ckpt_dir)
     n_gpus = 0 if (cpu_only or not torch.cuda.is_available()) else torch.cuda.device_count()
+
+    # Ensure `baseline` is always included so paired comparisons vs baseline work cleanly
+    variant_list = list(variants)
+    if not any(v["name"] == "baseline" for v in variant_list):
+        variant_list = [STEP2_VARIANTS[0]] + variant_list
 
     # Precompute OOF target ground-truth & tile_ids in fold order
     y_phys_list, y_scal_list, tile_list, fold_cell_slices = [], [], [], []
@@ -285,11 +422,13 @@ def run_step2_ablations(
     y_oof_scal = np.concatenate(y_scal_list, axis=0)
     tiles_oof = np.concatenate(tile_list, axis=0)
 
-    baseline_phys = None
-    run_rows: list[dict[str, Any]] = []
+    # First train/score WorldNet variants
+    oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
     total_device_s = 0.0
+    baseline_phys = None
+    baseline_scal = None
 
-    for var in variants:
+    for var in variant_list:
         vname = str(var["name"])
         t_var0 = time.perf_counter()
         try:
@@ -313,54 +452,187 @@ def run_step2_ablations(
             fold_s = sum(float(fold_outputs[fi["fold"]]["elapsed_s"]) for fi in kfolds["folds"])
             total_device_s += fold_s
             mean_ep = float(np.mean([fold_outputs[fi["fold"]]["best_epoch"] for fi in kfolds["folds"]]))
-
-            if vname == "baseline" or baseline_phys is None:
-                baseline_phys = oof_phys
-
-            row: dict[str, Any] = {
-                "variant": vname,
-                "status": "OK",
-                "wall_s": round(time.perf_counter() - t_var0, 2),
-                "device_gpu_s": round(fold_s, 2),
-                "mean_best_epoch": round(mean_ep, 1),
+            fold_hist = {
+                str(fi["fold"]): {
+                    "best_epoch": fold_outputs[fi["fold"]]["best_epoch"],
+                    "best_es_mse": fold_outputs[fi["fold"]]["best_early_stop_norm_mse"],
+                    "history": fold_outputs[fi["fold"]].get("history", []),
+                }
+                for fi in kfolds["folds"]
             }
-            pos_fold_gains = {g: 0 for g in GASES}
-            pass_gain = False
-            no_hurt = True
-
-            for g_idx, g_name in enumerate(GASES):
-                r2_phys = r2_score(y_oof_phys[:, 0, g_idx], oof_phys[:, 0, g_idx])
-                r2_scal = r2_score(y_oof_scal[:, 0, g_idx], oof_scal[:, 0, g_idx])
-                boot = paired_tile_block_bootstrap(y_oof_phys[:, 0, g_idx], oof_phys[:, 0, g_idx], baseline_phys[:, 0, g_idx], tiles_oof, n_boot=n_boot, seed=seed)
-                for _, sl in fold_cell_slices:
-                    r_v = r2_score(y_oof_phys[sl, 0, g_idx], oof_phys[sl, 0, g_idx])
-                    r_b = r2_score(y_oof_phys[sl, 0, g_idx], baseline_phys[sl, 0, g_idx])
-                    if np.isfinite(r_v) and np.isfinite(r_b) and r_v > r_b:
-                        pos_fold_gains[g_name] += 1
-
-                row[f"{g_name}_lead0_R2_phys"] = r2_phys
-                row[f"{g_name}_lead0_R2_toscale"] = r2_scal
-                row[f"{g_name}_delta_vs_base"] = boot["delta_r2"]
-                row[f"{g_name}_delta_lo"] = boot["delta_r2_lo"]
-                row[f"{g_name}_delta_hi"] = boot["delta_r2_hi"]
-
-                if vname != "baseline":
-                    if g_name in ("NO2", "CO") and (boot["delta_r2_lo"] > 0.0 or (boot["delta_r2"] >= STEP2_KEEP_REJECT_RULE["min_gain_if_not_95ci"] and pos_fold_gains[g_name] >= STEP2_KEEP_REJECT_RULE["min_positive_folds"])):
-                        pass_gain = True
-                    if boot["delta_r2"] < STEP2_KEEP_REJECT_RULE["max_other_gas_regression"] or boot["delta_r2_lo"] < -0.05:
-                        no_hurt = False
-
-            row["verdict"] = "BASELINE" if vname == "baseline" else ("KEEP" if (pass_gain and no_hurt) else "REJECT")
-            run_rows.append(row)
+            if vname == "baseline":
+                baseline_phys, baseline_scal = oof_phys, oof_scal
+            oof_store[vname] = (
+                oof_phys,
+                oof_scal,
+                {"status": "OK", "wall_s": round(time.perf_counter() - t_var0, 2), "device_gpu_s": round(fold_s, 2), "mean_best_epoch": round(mean_ep, 1), "fold_histories": fold_hist},
+            )
         except Exception as exc:
-            run_rows.append({"variant": vname, "status": f"FAILED: {str(exc)[:180]}", "verdict": "REJECT"})
+            oof_store[vname] = (
+                np.empty((0,)),
+                np.empty((0,)),
+                {"status": f"FAILED: {str(exc)[:200]}", "wall_s": round(time.perf_counter() - t_var0, 2), "device_gpu_s": 0.0, "mean_best_epoch": 0.0, "fold_histories": {}},
+            )
 
-    kept = [r for r in run_rows if r.get("verdict") == "KEEP"]
-    recommended = max(kept, key=lambda r: r.get("NO2_delta_vs_base", 0.0) + r.get("CO_delta_vs_base", 0.0))["variant"] if kept else "baseline"
+    # Also run regularized to_scale LightGBM on the exact same 5 folds and insert into same table
+    lgbm_metrics_rows: list[dict[str, Any]] = []
+    if include_lightgbm:
+        t_lgb0 = time.perf_counter()
+        try:
+            lgb_oof_phys, lgb_oof_scal, _ = _fit_lgbm_oof_arrays(ds, kfolds, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
+            oof_store["lightgbm_toscale_reg"] = (
+                lgb_oof_phys,
+                lgb_oof_scal,
+                {"status": "OK (CPU)", "wall_s": round(time.perf_counter() - t_lgb0, 2), "device_gpu_s": 0.0, "mean_best_epoch": 0.0, "fold_histories": {}},
+            )
+        except Exception as exc:
+            oof_store["lightgbm_toscale_reg"] = (
+                np.empty((0,)),
+                np.empty((0,)),
+                {"status": f"FAILED: {str(exc)[:200]}", "wall_s": round(time.perf_counter() - t_lgb0, 2), "device_gpu_s": 0.0, "mean_best_epoch": 0.0, "fold_histories": {}},
+            )
+
+    summary_rows: list[dict[str, Any]] = []
+    per_lead_rows: list[dict[str, Any]] = []
+
+    ordered_names = [v["name"] for v in variant_list] + (["lightgbm_toscale_reg"] if include_lightgbm else [])
+    for mname in ordered_names:
+        pred_phys, pred_scal, meta = oof_store[mname]
+        if meta["status"].startswith("FAILED") or baseline_phys is None:
+            summary_rows.append({"model": mname, "status": meta["status"], "verdict": "REJECT" if mname != "baseline" else "FAILED"})
+            continue
+
+        row: dict[str, Any] = {
+            "model": mname,
+            "status": meta["status"],
+            "wall_s": meta["wall_s"],
+            "device_gpu_s": meta["device_gpu_s"],
+            "mean_best_epoch": meta["mean_best_epoch"],
+        }
+        pass_gain = False
+        no_hurt = True
+
+        for g_idx, g_name in enumerate(GASES):
+            m6_p = paired_tile_bootstrap_mean6(y_oof_phys[:, :, g_idx], pred_phys[:, :, g_idx], baseline_phys[:, :, g_idx], tiles_oof, n_boot=n_boot, seed=seed + g_idx)
+            m6_s = paired_tile_bootstrap_mean6(y_oof_scal[:, :, g_idx], pred_scal[:, :, g_idx], baseline_scal[:, :, g_idx], tiles_oof, n_boot=n_boot, seed=100 + g_idx)
+
+            pos_folds = 0
+            for _, sl in fold_cell_slices:
+                f_p_m = np.nanmean([r2_score(y_oof_phys[sl, k, g_idx], pred_phys[sl, k, g_idx]) for k in range(6)])
+                f_p_b = np.nanmean([r2_score(y_oof_phys[sl, k, g_idx], baseline_phys[sl, k, g_idx]) for k in range(6)])
+                if np.isfinite(f_p_m) and np.isfinite(f_p_b) and f_p_m > f_p_b:
+                    pos_folds += 1
+
+            row[f"{g_name}_mean6_R2_phys"] = round(m6_p["mean_r2"], 4)
+            row[f"{g_name}_mean6_delta_phys"] = round(m6_p["delta_mean_r2"], 4)
+            row[f"{g_name}_mean6_delta_lo_phys"] = round(m6_p["delta_lo"], 4)
+            row[f"{g_name}_mean6_delta_hi_phys"] = round(m6_p["delta_hi"], 4)
+            row[f"{g_name}_mean6_R2_toscale"] = round(m6_s["mean_r2"], 4)
+            row[f"{g_name}_mean6_delta_toscale"] = round(m6_s["delta_mean_r2"], 4)
+            row[f"{g_name}_pos_folds_phys"] = int(pos_folds)
+
+            if mname not in ("baseline", "lightgbm_toscale_reg"):
+                if g_name in ("NO2", "CO") and (m6_p["delta_lo"] > 0.0 or (m6_p["delta_mean_r2"] >= STEP2_KEEP_REJECT_RULE["min_gain_if_not_95ci"] and pos_folds >= STEP2_KEEP_REJECT_RULE["min_positive_folds"])):
+                    pass_gain = True
+                if m6_p["delta_mean_r2"] < STEP2_KEEP_REJECT_RULE["max_other_gas_regression"] or m6_p["delta_lo"] < -0.05:
+                    no_hurt = False
+
+            for h_idx, h_days in enumerate(HORIZONS_DAYS):
+                r_p = r2_score(y_oof_phys[:, h_idx, g_idx], pred_phys[:, h_idx, g_idx])
+                r_s = r2_score(y_oof_scal[:, h_idx, g_idx], pred_scal[:, h_idx, g_idx])
+                bp = paired_tile_block_bootstrap(y_oof_phys[:, h_idx, g_idx], pred_phys[:, h_idx, g_idx], baseline_phys[:, h_idx, g_idx], tiles_oof, n_boot=n_boot, seed=seed)
+                bs_ci = paired_tile_block_bootstrap(y_oof_scal[:, h_idx, g_idx], pred_scal[:, h_idx, g_idx], baseline_scal[:, h_idx, g_idx], tiles_oof, n_boot=n_boot, seed=seed)
+                per_lead_rows.append(
+                    {
+                        "model": mname,
+                        "gas": g_name,
+                        "lead_days": int(h_days),
+                        "R2_phys": round(r_p, 4),
+                        "delta_vs_base_phys": round(bp["delta_r2"], 4),
+                        "delta_lo_phys": round(bp["delta_r2_lo"], 4),
+                        "delta_hi_phys": round(bp["delta_r2_hi"], 4),
+                        "R2_toscale": round(r_s, 4),
+                        "delta_vs_base_toscale": round(bs_ci["delta_r2"], 4),
+                        "delta_lo_toscale": round(bs_ci["delta_r2_lo"], 4),
+                        "delta_hi_toscale": round(bs_ci["delta_r2_hi"], 4),
+                    }
+                )
+
+        if mname == "baseline":
+            row["verdict"] = "BASELINE"
+        elif mname == "lightgbm_toscale_reg":
+            row["verdict"] = "REF_LGBM"
+        else:
+            row["verdict"] = "KEEP" if (pass_gain and no_hurt) else "REJECT"
+        summary_rows.append(row)
+
+    kept = [r for r in summary_rows if r.get("verdict") == "KEEP"]
+    recommended = max(kept, key=lambda r: r.get("NO2_mean6_delta_phys", 0.0) + r.get("CO_mean6_delta_phys", 0.0))["model"] if kept else "baseline"
+    fold_histories_all = {m: oof_store[m][2]["fold_histories"] for m in ordered_names if m in oof_store}
     return {
+        "mode": "step2_worldnet_small_5fold_ablations",
+        "checkpoints_seeded_from_input": int(n_seeded),
         "keep_reject_rule": STEP2_KEEP_REJECT_RULE,
-        "estimated_gpu_hours": estimate_step2_gpu_hours(n_variants=len(variants), n_folds=len(kfolds["folds"]), n_gpus=max(1, n_gpus)),
+        "estimated_gpu_hours": estimate_step2_gpu_hours(n_variants=len(variant_list), n_folds=len(kfolds["folds"]), n_gpus=max(1, n_gpus)),
         "actual_device_gpu_hours": round(total_device_s / 3600.0, 4),
-        "runs": run_rows,
+        "summary_table": summary_rows,
+        "per_lead_table": per_lead_rows,
+        "fold_histories": fold_histories_all,
+        "passed_settings": [r["model"] for r in kept],
         "recommended_setup": recommended,
     }
+
+
+def _fit_lgbm_oof_arrays(
+    ds: dict[str, Any],
+    kfolds: dict[str, Any],
+    max_train_rows: int = 300_000,
+    n_estimators: int = 250,
+    seed: int = 2026,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Train regularized `to_scale` LightGBM on the identical 5 folds and return OOF `(phys, scal)` arrays."""
+    import lightgbm as lgb
+    from worldnet.cv import _even_place_rows, _extract_lgbm_cell_matrix, worldnet_lgbm_feature_names
+
+    feat_names = worldnet_lgbm_feature_names()
+    oof_p, oof_s = [], []
+    for f_info in kfolds["folds"]:
+        f = int(f_info["fold"])
+        tr_idx = np.asarray(f_info["train_idx"], dtype=np.int64)
+        va_idx = np.asarray(f_info["val_idx"], dtype=np.int64)
+        valid_tr = ds["C"][tr_idx] > 0
+        valid_va = ds["C"][va_idx] > 0
+        X_tr = np.moveaxis(_extract_lgbm_cell_matrix(ds, tr_idx), 1, -1)[valid_tr]
+        X_va = np.moveaxis(_extract_lgbm_cell_matrix(ds, va_idx), 1, -1)[valid_va]
+        Y_tr_scal = to_scale(np.moveaxis(ds["Y"][tr_idx], (1, 2), (-2, -1))[valid_tr].astype(np.float64), lib=np)
+        place_tr = np.broadcast_to(ds["place"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
+        pred_va_s = np.full((len(X_va), 6, 3), np.nan, dtype=np.float32)
+
+        for g_idx in range(3):
+            for h_idx in range(6):
+                y_col = Y_tr_scal[:, h_idx, g_idx]
+                ok = np.where(np.isfinite(y_col))[0]
+                if len(ok) < 20:
+                    continue
+                pick = _even_place_rows(place_tr, ok, max_train_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
+                lo, hi = np.percentile(y_col[pick], (0.2, 99.8))
+                min_child = 300 if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
+                mdl = lgb.LGBMRegressor(
+                    n_estimators=n_estimators,
+                    learning_rate=0.05,
+                    num_leaves=47,
+                    min_child_samples=min_child,
+                    subsample=0.7,
+                    subsample_freq=1,
+                    colsample_bytree=0.5,
+                    reg_lambda=5.0,
+                    n_jobs=(1 if os.name == "nt" else 4),
+                    random_state=seed + 37 * f + 17 * g_idx + h_idx,
+                    verbose=-1,
+                )
+                mdl.fit(X_tr[pick], np.clip(y_col[pick], lo, hi))
+                pred_va_s[:, h_idx, g_idx] = mdl.predict(X_va).astype(np.float32)
+
+        oof_s.append(pred_va_s)
+        oof_p.append(from_scale(np.clip(pred_va_s, -12.0, 12.0)).astype(np.float32))
+    return np.concatenate(oof_p, axis=0), np.concatenate(oof_s, axis=0), feat_names

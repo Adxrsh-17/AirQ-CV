@@ -19,7 +19,7 @@ from typing import Any
 
 import pandas as pd
 
-from worldnet.ablation_step2 import run_step2_ablations
+from worldnet.ablation_step2 import STEP2_VARIANTS, run_step2_ablations
 from worldnet.cv import (
     audit_missing_labels_by_gas_and_lead,
     audit_tile_inventory_and_provenance,
@@ -59,6 +59,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--run-curve", action="store_true", help="Also run nested 10/30/60 LightGBM learning curve.")
     p.add_argument("--step1-cpu", action="store_true", help="Run Step 1 CPU audit, 5-fold tile CV splits, and to_scale LightGBM only.")
     p.add_argument("--step2-gpu", action="store_true", help="Run Step 2 WorldNet Small 5-fold GPU ablations with checkpoints.")
+    p.add_argument("--variants", nargs="+", default=None, help="Subset of Step 2 variant names (e.g., baseline).")
+    p.add_argument("--skip-lgbm", action="store_true", help="Skip LightGBM inside Step 2 (e.g., during Stage 2a baseline check).")
     p.add_argument("--dev-only", action="store_true", default=True, help="Mandatory dev-only guard (excludes IND & unseen countries).")
     p.add_argument("--cpu-only", action="store_true", help="Force CPU execution.")
     p.add_argument("--expected-commit", default="", help="Optional commit hash check across mounted shard provenance.")
@@ -146,19 +148,30 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.step2_gpu:
         kfolds = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
+        selected_variants = STEP2_VARIANTS
+        if args.variants:
+            wanted = set(args.variants)
+            selected_variants = [v for v in STEP2_VARIANTS if v["name"] in wanted]
+            if not selected_variants:
+                raise ValueError(f"No matching Step 2 variants for {args.variants}")
         step2_res = run_step2_ablations(
             ds=ds,
             kfolds=kfolds,
             out_dir=out_dir,
+            variants=selected_variants,
             epochs=args.step2_epochs,
             patience=args.step2_patience,
+            max_lgbm_rows=args.max_lgbm_rows,
+            lgbm_estimators=args.lgbm_estimators,
             n_boot=args.n_boot,
             seed=2026,
             cpu_only=args.cpu_only,
+            include_lightgbm=(not args.skip_lgbm),
         )
         (out_dir / "step2_gpu_results.json").write_text(json.dumps(step2_res, indent=2), encoding="utf-8")
-        pd.DataFrame(step2_res["runs"]).to_csv(out_dir / "step2_gpu_ablations.csv", index=False)
-        print(f"[Step 2 GPU] Recommended setup: {step2_res['recommended_setup']}")
+        pd.DataFrame(step2_res["summary_table"]).to_csv(out_dir / "step2_gpu_ablations.csv", index=False)
+        pd.DataFrame(step2_res["per_lead_table"]).to_csv(out_dir / "step2_gpu_per_lead.csv", index=False)
+        print(f"[Step 2 GPU] Passed: {step2_res['passed_settings']} | Recommended: {step2_res['recommended_setup']}")
         return 0
 
     result = evaluate_worldnet_dev_only(
