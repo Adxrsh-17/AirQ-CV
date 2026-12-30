@@ -29,6 +29,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--expected-commit", default="a1242bb", help="Required provenance commit prefix.")
     p.add_argument("--max-lgbm-rows", type=int, default=300_000)
     p.add_argument("--lgbm-estimators", type=int, default=250)
+    p.add_argument("--max-cqr-rows", type=int, default=120_000)
+    p.add_argument("--cqr-epochs", type=int, default=25)
+    p.add_argument("--skip-cqr", action="store_true")
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--cpu-only", action="store_true")
     return p.parse_args(argv)
@@ -65,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_dirs=args.checkpoint_dirs,
         max_lgbm_rows=args.max_lgbm_rows,
         lgbm_estimators=args.lgbm_estimators,
+        run_split_cqr=(not args.skip_cqr),
+        max_cqr_rows=args.max_cqr_rows,
+        cqr_epochs=args.cqr_epochs,
         n_boot=args.n_boot,
         seed=2026,
         cpu_only=args.cpu_only,

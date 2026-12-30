@@ -19,7 +19,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from calibration.cqr import _conformal_quantile, evaluate_coverage_with_bootstrap
+from calibration.cqr import (
+    QuantileTrainerConfig,
+    SplitCQRCalibrator,
+    _conformal_quantile,
+    evaluate_coverage_with_bootstrap,
+)
 from phase0.baselines import SeasonOnlyBaseline
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
 from worldnet.ablation_step2 import STEP2_VARIANTS, predict_fold_cells
@@ -29,6 +34,7 @@ from worldnet.cv import (
     _extract_lgbm_cell_matrix,
     audit_missing_labels_by_gas_and_lead,
     geodesic_distance_km,
+    worldnet_lgbm_feature_names,
 )
 from worldnet.dataset import compute_train_stats
 from worldnet.stage3_eval import (
@@ -74,6 +80,9 @@ def evaluate_locked_india(
     checkpoint_dirs: list[str] | None = None,
     max_lgbm_rows: int = 300_000,
     lgbm_estimators: int = 250,
+    run_split_cqr: bool = True,
+    max_cqr_rows: int = 120_000,
+    cqr_epochs: int = 25,
     n_boot: int = 500,
     seed: int = 2026,
     cpu_only: bool = False,
@@ -310,7 +319,7 @@ def evaluate_locked_india(
     q80 = q80_folds.mean(axis=0)[None, :, :]
     q95 = q95_folds.mean(axis=0)[None, :, :]
     z_map = {0.80: 1.28155, 0.95: 1.95996}
-    cov_methods = {
+    cov_methods: dict[str, dict[float, tuple[np.ndarray, np.ndarray]]] = {
         "worldnet_logvar_uncal": {
             0.80: (wn_s - z_map[0.80] * wn_sig, wn_s + z_map[0.80] * wn_sig),
             0.95: (wn_s - z_map[0.95] * wn_sig, wn_s + z_map[0.95] * wn_sig),
@@ -320,6 +329,65 @@ def evaluate_locked_india(
             0.95: (mix_s - q95 * wn_sig, mix_s + q95 * wn_sig),
         },
     }
+    if run_split_cqr:
+        dev_pool_idx = np.unique(
+            np.concatenate([np.asarray(fi["val_idx"], dtype=np.int64) for fi in kfolds["folds"]])
+        )
+        valid_pool = ds_dev["C"][dev_pool_idx] > 0
+        X_dev_cqr = np.moveaxis(_extract_lgbm_cell_matrix(ds_dev, dev_pool_idx), 1, -1)[valid_pool]
+        Y_dev_cqr = to_scale(
+            np.moveaxis(ds_dev["Y"][dev_pool_idx], (1, 2), (-2, -1))[valid_pool].astype(np.float64), lib=np
+        ).astype(np.float32)
+        place_dev_cqr = np.broadcast_to(ds_dev["place"][dev_pool_idx][:, None, None], valid_pool.shape)[valid_pool]
+        tiles_dev_cqr = np.broadcast_to(ds_dev["tile_ids"][dev_pool_idx][:, None, None], valid_pool.shape)[valid_pool]
+        feat_names_cqr = worldnet_lgbm_feature_names()
+
+        cqr_lo_80 = np.full_like(mix_s, np.nan)
+        cqr_hi_80 = np.full_like(mix_s, np.nan)
+        cqr_lo_95 = np.full_like(mix_s, np.nan)
+        cqr_hi_95 = np.full_like(mix_s, np.nan)
+        use_gpu_cqr = (not cpu_only) and torch.cuda.is_available()
+
+        for g_idx in range(3):
+            has_any = np.where(np.isfinite(Y_dev_cqr[:, :, g_idx]).any(axis=1))[0]
+            if len(has_any) < 40:
+                continue
+            pick = _even_place_rows(place_dev_cqr, has_any, max_cqr_rows, seed=seed + 300 + g_idx)
+            cfg = QuantileTrainerConfig(
+                hidden_dim=64,
+                dropout=0.05,
+                epochs=cqr_epochs,
+                batch_size=min(2048, max(32, len(pick) // 4)),
+                lr=3e-3,
+                weight_decay=1e-2,
+                use_amp=use_gpu_cqr,
+                device_id=(0 if use_gpu_cqr else None),
+                use_cosine_lr=True,
+                early_stopping=True,
+                eval_interval=5,
+                patience=10,
+                already_log_scaled=True,
+                seed=seed + g_idx,
+            )
+            cal = SplitCQRCalibrator(cfg).fit(
+                X_dev_cqr[pick],
+                Y_dev_cqr[pick, :, g_idx],
+                feature_names=feat_names_cqr,
+                tile_ids_dev=tiles_dev_cqr[pick],
+                cal_frac=0.25,
+            )
+            for h_idx in range(6):
+                iv80 = cal.predict_interval(X_ind_lgbm, horizon_idx=h_idx, nominal_coverage=0.80)
+                iv95 = cal.predict_interval(X_ind_lgbm, horizon_idx=h_idx, nominal_coverage=0.95)
+                cqr_lo_80[:, h_idx, g_idx] = iv80.q_lo
+                cqr_hi_80[:, h_idx, g_idx] = iv80.q_hi
+                cqr_lo_95[:, h_idx, g_idx] = iv95.q_lo
+                cqr_hi_95[:, h_idx, g_idx] = iv95.q_hi
+
+        cov_methods["split_cqr_quantilenet"] = {
+            0.80: (cqr_lo_80, cqr_hi_80),
+            0.95: (cqr_lo_95, cqr_hi_95),
+        }
     coverage_rows: list[dict[str, Any]] = []
     for sub_name in ("all_locked_india", "tamil_nadu"):
         mk = subsets[sub_name]

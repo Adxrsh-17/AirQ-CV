@@ -83,6 +83,8 @@ def test_final_locked_india_eval_synthetic(tmp_path: Path):
         "--out-dir", str(out_dir),
         "--variant", "narrow_no_land",
         "--lgbm-estimators", "8",
+        "--max-cqr-rows", "1000",
+        "--cqr-epochs", "2",
         "--n-boot", "20",
         "--cpu-only",
     ])
@@ -96,4 +98,7 @@ def test_final_locked_india_eval_synthetic(tmp_path: Path):
     subsets = {r["subset"] for r in res["summary_table"]}
     assert {"all_locked_india", "tamil_nadu", "india_non_tn", "india_pre_2025", "india_2025_2026_forward"} <= subsets
     assert len(res["cqr_coverage_table"]) > 0
+    assert {r["method"] for r in res["cqr_coverage_table"]} == {
+        "worldnet_logvar_uncal", "conformal_mix_dev_cal", "split_cqr_quantilenet"
+    }
     assert len(res["shortcut_probes"]) > 0
