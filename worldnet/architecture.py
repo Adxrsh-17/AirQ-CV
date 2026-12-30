@@ -195,8 +195,9 @@ def worldnet_loss(
     y: torch.Tensor,
     b: dict[str, torch.Tensor],
     st: dict[str, torch.Tensor],
+    land_loss_weight: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """L = MSE(y_hat) + 0.5 * MSE(y_land) + 0.05 * heteroscedastic NLL."""
+    """L = MSE(y_hat) + land_loss_weight * MSE(y_land) + 0.05 * heteroscedastic NLL."""
     land, total, lv = (q.float() for q in out)
     finite = torch.isfinite(y).float()
     y_norm = (torch.nan_to_num(y).clamp(st["lo"], st["hi"]) - st["ym"]) / st["ys"]
@@ -209,5 +210,5 @@ def worldnet_loss(
     lv = lv.clamp(-6.0, 4.0)
     nll = ((((total.detach() - y_norm) ** 2) * torch.exp(-lv) + lv) * w).sum((0, 3, 4)) / n
     total_mse = mse(total)
-    loss = total_mse + 0.5 * mse(land) + 0.05 * nll.mean()
+    loss = total_mse + (float(land_loss_weight) * mse(land) if land_loss_weight > 0.0 else 0.0) + 0.05 * nll.mean()
     return loss, total_mse.detach()

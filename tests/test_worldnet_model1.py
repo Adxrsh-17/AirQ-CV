@@ -168,3 +168,76 @@ def test_dev_only_runner_end_to_end_excludes_ind_and_unseen(tmp_path: Path):
     ds_with_ind = load_worldnet_dataset_from_tiles([str(tile_dir)], exclude_countries=())
     with pytest.raises(RuntimeError, match="IND tiles detected"):
         build_dev_only_splits(ds_with_ind)
+
+
+def test_step1_cv_provenance_collision_and_step2_checkpoint_smoke(tmp_path: Path):
+    from worldnet.ablation_step2 import STEP2_VARIANTS, run_step2_ablations
+    from worldnet.cv import build_fixed_dev_tile_kfolds
+
+    s0 = tmp_path / "shard0"
+    s1 = tmp_path / "shard1"
+    s0.mkdir()
+    s1.mkdir()
+
+    # 10 geographically spread non-IND/non-unseen-test dev tiles (>250 km apart across regions)
+    coords = [
+        ("USA_A", "USA", 35.0, -95.0),
+        ("USA_B", "USA", 41.0, -75.0),
+        ("CAN_A", "CAN", 49.0, -120.0),
+        ("BRA_A", "BRA", -23.5, -46.6),
+        ("BRA_B", "BRA", -12.0, -38.5),
+        ("DEU_A", "DEU", 51.0, 10.0),
+        ("FRA_A", "FRA", 43.5, 2.0),
+        ("ITA_A", "ITA", 41.9, 12.5),
+        ("MAR_A", "MAR", 33.5, -7.5),
+        ("JPN_A", "JPN", 35.7, 139.7),
+    ]
+    for i, (tname, ctry, la, lo) in enumerate(coords):
+        _write_synthetic_w_npz((s0 if i < 6 else s1) / f"w_{tname}.npz", ctry, la, lo, n_dates=6, seed=10 + i)
+
+    # Inject duplicate tile filename in shard1 + locked IND & unseen AUS + run_provenance.json
+    _write_synthetic_w_npz(s1 / "w_USA_A.npz", "USA", 35.0, -95.0, n_dates=6, seed=10)
+    _write_synthetic_w_npz(s1 / "w_IND_01.npz", "IND", 11.5, 79.5, n_dates=6, seed=99)
+    _write_synthetic_w_npz(s1 / "w_AUS_01.npz", "AUS", -33.8, 151.2, n_dates=6, seed=98)
+    (s0 / "run_provenance.json").write_text(json.dumps({"commit": "a1242bb", "shard_name": "pilot_0"}), encoding="utf-8")
+
+    out_dir = tmp_path / "step1_out"
+    rc = kaggle_worldnet_main([
+        "--tile-dirs", str(s0), str(s1),
+        "--out-dir", str(out_dir),
+        "--lgbm-estimators", "10",
+        "--n-boot", "25",
+        "--step1-cpu",
+    ])
+    assert rc == 0
+
+    s1_res = json.loads((out_dir / "step1_cpu_results.json").read_text(encoding="utf-8"))
+    prov = s1_res["provenance_and_collisions"]
+    assert prov["n_raw_npz_paths"] == 13
+    assert prov["n_unique_tile_files"] == 12
+    assert prov["n_duplicate_paths_dropped"] == 1
+    assert prov["collisions"][0]["tile_file"] == "w_USA_A.npz"
+    assert prov["provenance_commits"] == ["a1242bb"]
+
+    spaces = {r["space"] for r in s1_res["lightgbm_cv"]["metrics_both_spaces"]}
+    assert spaces == {"physical", "to_scale"}
+    assert s1_res["kfold_summary"]["n_folds"] == 5
+    for fold_r in s1_res["kfold_summary"]["folds"]:
+        if fold_r["min_train_to_val_km"] is not None:
+            assert fold_r["min_train_to_val_km"] >= 250.0
+        if fold_r["min_early_to_val_km"] is not None:
+            assert fold_r["min_early_to_val_km"] >= 250.0
+
+    # Verify Step 2 runner with checkpoint saving on baseline + 15_shared_bands (all 5 folds)
+    ds = load_worldnet_dataset_from_tiles([str(s0), str(s1)], exclude_countries=("IND",))
+    kf = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
+    test_vars = [STEP2_VARIANTS[0], STEP2_VARIANTS[5]]
+    s2_res = run_step2_ablations(ds, kf, out_dir=out_dir, variants=test_vars, epochs=1, patience=2, n_boot=20, cpu_only=True)
+    assert len(s2_res["runs"]) == 2
+    assert all(r["status"] == "OK" for r in s2_res["runs"])
+    assert (out_dir / "checkpoints_step2" / "shared_15_bands_fold0.pt").exists()
+    # Also verify Step 2 single-fold no_land_loss and no_history_inputs complete & save checkpoints
+    s2_extra = run_step2_ablations(
+        ds, {"folds": [kf["folds"][0]]}, out_dir=out_dir, variants=[STEP2_VARIANTS[3], STEP2_VARIANTS[4]], epochs=1, patience=2, n_boot=10, cpu_only=True
+    )
+    assert all(r["status"] == "OK" for r in s2_extra["runs"])

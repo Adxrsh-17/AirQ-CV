@@ -19,6 +19,13 @@ from typing import Any
 
 import pandas as pd
 
+from worldnet.ablation_step2 import run_step2_ablations
+from worldnet.cv import (
+    audit_missing_labels_by_gas_and_lead,
+    audit_tile_inventory_and_provenance,
+    build_fixed_dev_tile_kfolds,
+    fit_eval_lightgbm_cv,
+)
 from worldnet.dataset import load_worldnet_dataset_from_tiles
 from worldnet.train_dev import evaluate_worldnet_dev_only
 
@@ -33,25 +40,8 @@ def _discover_tile_dirs(explicit_dirs: list[str] | None) -> list[str]:
     return ["data/pilot_shards"] if os.path.isdir("data/pilot_shards") else ["."]
 
 
-def _collect_shard_provenance(tile_dirs: list[str]) -> list[dict[str, Any]]:
-    prov: list[dict[str, Any]] = []
-    for root in tile_dirs:
-        for fp in sorted(glob.glob(os.path.join(root, "**", "*_summary.json"), recursive=True)):
-            try:
-                with open(fp, "r", encoding="utf-8") as fh:
-                    meta = json.load(fh)
-                prov.append(
-                    {
-                        "summary_file": fp,
-                        "shard_name": meta.get("shard_name"),
-                        "git_commit": meta.get("git_commit"),
-                        "n_tiles_kept": meta.get("n_tiles_kept"),
-                        "paused_for_budget": meta.get("paused_for_budget"),
-                    }
-                )
-            except Exception:
-                pass
-    return prov
+def _collect_shard_provenance(tile_dirs: list[str]) -> dict[str, Any]:
+    return audit_tile_inventory_and_provenance(tile_dirs)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -59,15 +49,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tile-dirs", nargs="+", default=None, help="Root directories containing w_*.npz tiles.")
     p.add_argument("--out-dir", default="/kaggle/working" if os.path.isdir("/kaggle/working") else "runs/worldnet_dev")
     p.add_argument("--epochs", type=int, default=12)
+    p.add_argument("--step2-epochs", type=int, default=30)
+    p.add_argument("--step2-patience", type=int, default=6)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--max-lgbm-rows", type=int, default=300_000)
     p.add_argument("--lgbm-estimators", type=int, default=250)
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--curve-dates", type=int, default=None, help="Optional date cap (10, 30, or 60).")
     p.add_argument("--run-curve", action="store_true", help="Also run nested 10/30/60 LightGBM learning curve.")
+    p.add_argument("--step1-cpu", action="store_true", help="Run Step 1 CPU audit, 5-fold tile CV splits, and to_scale LightGBM only.")
+    p.add_argument("--step2-gpu", action="store_true", help="Run Step 2 WorldNet Small 5-fold GPU ablations with checkpoints.")
     p.add_argument("--dev-only", action="store_true", default=True, help="Mandatory dev-only guard (excludes IND & unseen countries).")
     p.add_argument("--cpu-only", action="store_true", help="Force CPU execution.")
-    p.add_argument("--expected-commit", default="", help="Optional commit hash check across mounted shard summaries.")
+    p.add_argument("--expected-commit", default="", help="Optional commit hash check across mounted shard provenance.")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
 
@@ -82,19 +76,90 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("No valid tile directories found.")
 
     provenance = _collect_shard_provenance(tile_dirs)
-    if args.expected_commit and provenance:
-        commits = {str(p.get("git_commit") or "") for p in provenance if p.get("git_commit")}
-        bad = {c for c in commits if not c.startswith(args.expected_commit)}
+    if args.expected_commit and provenance.get("provenance_commits"):
+        bad = {c for c in provenance["provenance_commits"] if not str(c).startswith(args.expected_commit)}
         if bad:
             raise RuntimeError(f"Shard commit mismatch! Expected {args.expected_commit}, found {sorted(bad)}")
 
-    print(f"[WorldNet Dev] Loading tiles from {len(tile_dirs)} root(s): {tile_dirs}")
+    print(
+        f"[WorldNet Dev] Inventory: {provenance['n_raw_npz_paths']} w_*.npz paths -> "
+        f"{provenance['n_unique_tile_files']} unique tiles (dropped {provenance['n_duplicate_paths_dropped']})"
+    )
     ds = load_worldnet_dataset_from_tiles(
         tile_dirs=tile_dirs,
         exclude_countries=("IND",),
         curve_dates=args.curve_dates,
     )
     print(f"[WorldNet Dev] Loaded {len(ds['X'])} scenes across {len(ds['tile_meta'])} dev tiles.")
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.step1_cpu:
+        kfolds = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
+        missing_rows = audit_missing_labels_by_gas_and_lead(ds)
+        lgb_res = fit_eval_lightgbm_cv(
+            ds=ds,
+            kfolds=kfolds,
+            max_train_rows=args.max_lgbm_rows,
+            n_estimators=args.lgbm_estimators,
+            n_boot=args.n_boot,
+            seed=2026,
+        )
+        fold_summary = [
+            {
+                "fold": f["fold"],
+                "n_train_tiles": len(f["train_tiles"]),
+                "n_early_tiles": len(f["early_tiles"]),
+                "n_val_tiles": len(f["val_tiles"]),
+                "n_buffer_tiles": len(f["buffer_tiles"]),
+                "min_train_to_val_km": f["min_train_to_val_km"],
+                "min_early_to_val_km": f["min_early_to_val_km"],
+            }
+            for f in kfolds["folds"]
+        ]
+        step1_out = {
+            "mode": "step1_cpu_dev_validation",
+            "ind_excluded": True,
+            "unseen_countries_unchanged": True,
+            "provenance_and_collisions": provenance,
+            "missing_labels_dev_pool": missing_rows,
+            "kfold_summary": {
+                "n_folds": kfolds["n_folds"],
+                "buffer_km": kfolds["buffer_km"],
+                "n_eligible_tiles": kfolds["n_eligible_tiles"],
+                "excluded_unseen_or_buffer_tiles": kfolds["excluded_unseen_or_buffer_tiles"],
+                "folds": fold_summary,
+            },
+            "lightgbm_cv": lgb_res,
+        }
+        (out_dir / "step1_cpu_results.json").write_text(json.dumps(step1_out, indent=2), encoding="utf-8")
+        pd.DataFrame(lgb_res["metrics_both_spaces"]).to_csv(out_dir / "step1_lightgbm_metrics.csv", index=False)
+        print("[Step 1 CPU] Lead-0 to_scale vs physical R2 (OOF 5-fold):")
+        for row in lgb_res["metrics_both_spaces"]:
+            if int(row["lead_days"]) == 0 and row["model"] == "lightgbm_toscale_reg":
+                print(
+                    f"  [{row['space']:8s}] {row['gas']}: R2={row['R2']:.3f} "
+                    f"(delta_vs_season={row['delta_R2_vs_season']:+.3f} [{row['delta_R2_lo']:+.3f}, {row['delta_R2_hi']:+.3f}])"
+                )
+        return 0
+
+    if args.step2_gpu:
+        kfolds = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
+        step2_res = run_step2_ablations(
+            ds=ds,
+            kfolds=kfolds,
+            out_dir=out_dir,
+            epochs=args.step2_epochs,
+            patience=args.step2_patience,
+            n_boot=args.n_boot,
+            seed=2026,
+            cpu_only=args.cpu_only,
+        )
+        (out_dir / "step2_gpu_results.json").write_text(json.dumps(step2_res, indent=2), encoding="utf-8")
+        pd.DataFrame(step2_res["runs"]).to_csv(out_dir / "step2_gpu_ablations.csv", index=False)
+        print(f"[Step 2 GPU] Recommended setup: {step2_res['recommended_setup']}")
+        return 0
 
     result = evaluate_worldnet_dev_only(
         ds=ds,
@@ -109,8 +174,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     result["shard_provenance"] = provenance
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "dev_only_worldnet_results.json"
     csv_path = out_dir / "dev_only_worldnet_metrics.csv"
 
