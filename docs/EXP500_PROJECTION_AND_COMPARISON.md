@@ -88,6 +88,22 @@ Even at `500` places (`~1/4` of your friend's `2,016` places), your pipeline fix
 
 ---
 
-## 5. Practical Execution Summary (`Batch 1` Already Running)
+## 5. Actionable Plan to Generalize to Tamil Nadu (Once `500 × 60` Data Completes)
+
+**Yes — we can improve Tamil Nadu generalization significantly**, and we should explicitly build and validate two clean, non-leaking tracks in training once `exp500-00..39` finishes:
+
+### Track A — Pure Zero-Shot Cross-Country Generalization (`0` India Tiles in Training)
+Why TN `NO₂` collapsed zero-shot (`-0.301` phys / `-0.526` `to_scale`, while `season_only` itself hit `-0.362` / `-0.505`) is **not** random: Tamil Nadu (`8°N–13.6°N`) is a low-latitude coastal monsoon zone whose Oct–Dec Northeast Monsoon seasonal cycle and bright coastal backgrounds anti-correlate with the mid-latitude Europe/US/North-China majority (`>20°N`) in `85` tiles. Once `500` global places complete (~`5×` more tropical latitudes in South America, Africa, Southeast Asia), we apply three training-side fixes directly inside `WorldNet` + `Model 1 Mix`:
+1. **Macro-Climate × Albedo Group DRO ([shortcuts/group_dro.py](file:///c:/Users/Adarsh_Pradeep/OneDrive/Desktop/4th%20Yr%20Sem%207/Project%20Phase%201/Projects/Adarsh%5BPHASE-1%5D/shortcuts/group_dro.py), [shortcuts/groups.py](file:///c:/Users/Adarsh_Pradeep/OneDrive/Desktop/4th%20Yr%20Sem%207/Project%20Phase%201/Projects/Adarsh%5BPHASE-1%5D/shortcuts/groups.py)):** Weight training risk over `(tropical < 23.5°, subtropical, temperate) × surface albedo` groups instead of unweighted global MSE (zero coordinates at inference), preventing majority mid-latitude countries from drowning out tropical coastal representations.
+2. **Scale-Unlocked `WorldNet` + Prithvi + `to_scale LightGBM` Mix ([worldnet/prithvi_priority1.py](file:///c:/Users/Adarsh_Pradeep/OneDrive/Desktop/4th%20Yr%20Sem%207/Project%20Phase%201/Projects/Adarsh%5BPHASE-1%5D/worldnet/prithvi_priority1.py), [worldnet/prithvi_dual_branch.py](file:///c:/Users/Adarsh_Pradeep/OneDrive/Desktop/4th%20Yr%20Sem%207/Project%20Phase%201/Projects/Adarsh%5BPHASE-1%5D/worldnet/prithvi_dual_branch.py)):** On `85` tiles, `WorldNet` underperformed `LightGBM` on India/TN transfer; at `500` places, combining larger `WorldNet` (`32,64,128` / `48,96,192`), `to_scale LightGBM`, and frozen/dual-branch `Prithvi-EO-2.0` features directly targets cross-continent domain shift.
+3. **Background-Subtracted Plume Features ([plumes/cmf.py](file:///c:/Users/Adarsh_Pradeep/OneDrive/Desktop/4th%20Yr%20Sem%207/Project%20Phase%201/Projects/Adarsh%5BPHASE-1%5D/plumes/cmf.py)):** Adding L1C/L2A clustered Clutter Matched Filter (`CMF_sat`) spectral contrast features (with zero wind or S5P inputs) gives models a surface-albedo-invariant emission signal across bright tropical surfaces. *(We will test each addition on dev CV + Group DRO before scoring.)*
+
+### Track B — Separate "Leave-Tamil-Nadu-Out" Regional Generalization (`>= 250 km` Buffer Around TN)
+- Look at why `antonioroger2/AirQ` reached positive Tamil Nadu `NO₂` (`+0.198` at `0 d`, `+0.098` at `30 d` `to_scale`) and `CO` (`+0.287–0.446`) *only* in its "other India places in training" table (`RESULTS.md`), while still collapsing `-0.192 to -0.579` when India was completely out: **having non-TN Indian industrial/agricultural tiles (`>= 250 km` away from TN) anchors the South-Asian atmospheric baseline without leaking TN.**
+- We will **never** mix Track B into Track A's zero-shot country table (`IND` + `AUS/KOR/ARG/EGY/TUR`). Instead, as a clearly labeled **second evaluation track** once `500` places finish, we train on **`500` global tiles + `~34` non-TN Indian tiles (`>= 250 km` north of Tamil Nadu)** while keeping **all `15` Tamil Nadu tiles strictly held out (`>= 250 km` buffer)** — testing whether our `18`-band `Model 1 Mix + Group DRO + SplitCQR` achieves strong positive `R²` across **unseen Tamil Nadu** on `NO₂`, `SO₂`, and `CO`.
+
+---
+
+## 6. Practical Execution Summary (`Batch 1` Already Running)
 - **Batch 1 (`exp500-00..04`, `50` places)** is currently **`RUNNING`** on Kaggle CPU (`a1242bb`, `18` bands, `60` dates, `1` worker, `8.25 h`).
-- Due to Kaggle's **`Maximum batch CPU session count of 5 reached`** limit, shards **`exp500-05..39`** run across **`7` remaining batches of `5`** via [launch_exp500_batch.py](file:///C:/Users/Adarsh_Pradeep/.gemini/antigravity/brain/4b7cd75a-00a4-48cc-a1bc-f9416735cb77/scratch/launch_exp500_batch.py) before launching the final `500`-place **`WorldNet (32,64,128 / 48,96,192) + LightGBM + SplitCQR`** GPU run.
+- Due to Kaggle's **`Maximum batch CPU session count of 5 reached`** limit, shards **`exp500-05..39`** run across **`7` remaining batches of `5`** via [launch_exp500_batch.py](file:///C:/Users/Adarsh_Pradeep/.gemini/antigravity/brain/4b7cd75a-00a4-48cc-a1bc-f9416735cb77/scratch/launch_exp500_batch.py) before launching the final `500`-place **`WorldNet + LightGBM + Group DRO + SplitCQR`** GPU run.
