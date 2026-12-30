@@ -163,6 +163,7 @@ def _around_5x5(a: np.ndarray, r: int = 2) -> np.ndarray:
 def load_worldnet_dataset_from_tiles(
     tile_dirs: Sequence[str],
     exclude_countries: Sequence[str] = ("IND",),
+    include_countries: Sequence[str] | None = None,
     curve_dates: int | None = None,
     min_cell_valid_frac: float = MIN_CELL_CLEAR_FRAC,
 ) -> dict[str, Any]:
@@ -182,18 +183,20 @@ def load_worldnet_dataset_from_tiles(
                 files.append(fp)
 
     excl = {str(c).upper() for c in exclude_countries}
+    incl = {str(c).upper() for c in include_countries} if include_countries is not None else None
     X80_all, S20_all, C20_all, Y_all = [], [], [], []
     Hm_all, Hs_all, F_all, fine_ok_all, sun_all = [], [], [], [], []
     lgbm_blocks = []
-    place_ids, countries, tile_names, lat_list, lon_list, day_list, tier_list = [], [], [], [], [], [], []
+    place_ids, countries, kinds, tile_names, lat_list, lon_list, day_list, tier_list = [], [], [], [], [], [], [], []
     tile_meta = []
 
     p_idx = 0
     for fp in files:
         z = np.load(fp, allow_pickle=False)
         ctry = str(z["country"]).upper()
-        if ctry in excl:
+        if ctry in excl or (incl is not None and ctry not in incl):
             continue
+        kind_v = str(z["kind"]) if "kind" in z else ""
         days = np.asarray(z["day"], dtype=np.int64)
         tiers = np.asarray(z["curve_tier"], dtype=np.int16) if "curve_tier" in z else np.full(len(days), 60, np.int16)
         keep_t = (tiers <= int(curve_dates)) if curve_dates is not None else np.ones(len(days), dtype=bool)
@@ -251,12 +254,13 @@ def load_worldnet_dataset_from_tiles(
 
         place_ids.append(np.full(T_t, p_idx, dtype=np.int32))
         countries.append(np.full(T_t, ctry, dtype="<U8"))
+        kinds.append(np.full(T_t, kind_v, dtype="<U16"))
         tile_names.append(np.full(T_t, tname, dtype="<U24"))
         lat_list.append(np.full(T_t, lat_v, dtype=np.float64))
         lon_list.append(np.full(T_t, lon_v, dtype=np.float64))
         day_list.append(days_t)
         tier_list.append(tiers_t)
-        tile_meta.append({"place": p_idx, "tile": tname, "country": ctry, "lat": lat_v, "lon": lon_v, "n_dates": T_t})
+        tile_meta.append({"place": p_idx, "tile": tname, "country": ctry, "kind": kind_v, "lat": lat_v, "lon": lon_v, "n_dates": T_t})
         p_idx += 1
 
     if not X80_all:
@@ -275,6 +279,7 @@ def load_worldnet_dataset_from_tiles(
         "lgbm_X": np.concatenate(lgbm_blocks, axis=0),
         "place": np.concatenate(place_ids, axis=0),
         "countries": np.concatenate(countries, axis=0),
+        "kinds": np.concatenate(kinds, axis=0),
         "tile_ids": np.concatenate(tile_names, axis=0),
         "lat": np.concatenate(lat_list, axis=0),
         "lon": np.concatenate(lon_list, axis=0),
