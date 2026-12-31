@@ -40,7 +40,7 @@ from worldnet.ablation_step2 import (
     paired_tile_bootstrap_mean6,
     predict_fold_cells,
 )
-from worldnet.architecture import GASES, HORIZONS_DAYS, from_scale, to_scale
+from worldnet.architecture import GASES, HORIZONS_DAYS, SMALL_WIDTHS, from_scale, to_scale
 from worldnet.cv import (
     _even_place_rows,
     _extract_lgbm_cell_matrix,
@@ -83,6 +83,17 @@ def build_stage3_variants(coral_weight: float = 0.5) -> list[dict[str, Any]]:
         "coral_weight": float(coral_weight),
     }
     return [base, narrow, no_land, narrow_no_land, narrow_no_land_coral]
+
+
+def build_scaled_variants() -> list[dict[str, Any]]:
+    """Variants for scaled (300-500 place) GPU evaluation: narrow_no_land + wider small_no_land."""
+    narrow_no_land = build_stage3_variants(coral_weight=0.0)[3]
+    small_no_land = {
+        **narrow_no_land,
+        "name": "small_no_land",
+        "widths": SMALL_WIDTHS,
+    }
+    return [narrow_no_land, small_no_land]
 
 
 def _mix_predictions(
@@ -622,14 +633,15 @@ def run_stage3_dev_suite(
     cpu_only: bool = False,
     run_split_cqr: bool = True,
     run_scale_curve: bool = True,
+    scaled_mode: bool = False,
 ) -> dict[str, Any]:
-    """Run complete Stage 3 Dev Suite on the fixed 5-fold >= 250 km dev CV."""
+    """Run complete Stage 3 Dev Suite (or lean `--scaled-gpu` 300-place suite) on 5-fold >= 250 km dev CV."""
     t_suite0 = time.perf_counter()
     out_path = Path(out_dir)
     ckpt_dir = out_path / "checkpoints_step2"
     n_seeded = _seed_input_checkpoints(ckpt_dir)
     n_gpus = 0 if (cpu_only or not torch.cuda.is_available()) else torch.cuda.device_count()
-    variants = build_stage3_variants(coral_weight=coral_weight)
+    variants = build_scaled_variants() if scaled_mode else build_stage3_variants(coral_weight=coral_weight)
 
     # 1. Ground truth & fold slices
     y_phys_list, y_scal_list, tile_list, ctry_list, fold_cell_slices = [], [], [], [], []
@@ -708,36 +720,49 @@ def run_stage3_dev_suite(
 
     # 4. Build Model 1 Mix blends in to_scale space
     lgb_s = lgb_res["lgb_scal"]
-    for mix_name, net_s in (
-        ("mix_narrow", oof_store["narrow_24_48_96"][1]),
-        ("mix_no_land", oof_store["no_land_loss"][1]),
-        ("mix_narrow_no_land", oof_store["narrow_no_land"][1]),
-        ("mix_narrow_no_land_coral", oof_store["narrow_no_land_coral"][1]),
-        ("mix_two_nets", 0.5 * oof_store["narrow_24_48_96"][1] + 0.5 * oof_store["no_land_loss"][1]),
-    ):
+    if scaled_mode:
+        mix_specs = [
+            ("mix_narrow_no_land", oof_store["narrow_no_land"][1]),
+            ("mix_small_no_land", oof_store["small_no_land"][1]),
+            ("mix_two_nets", 0.5 * oof_store["narrow_no_land"][1] + 0.5 * oof_store["small_no_land"][1]),
+        ]
+    else:
+        mix_specs = [
+            ("mix_narrow", oof_store["narrow_24_48_96"][1]),
+            ("mix_no_land", oof_store["no_land_loss"][1]),
+            ("mix_narrow_no_land", oof_store["narrow_no_land"][1]),
+            ("mix_narrow_no_land_coral", oof_store["narrow_no_land_coral"][1]),
+            ("mix_two_nets", 0.5 * oof_store["narrow_24_48_96"][1] + 0.5 * oof_store["no_land_loss"][1]),
+        ]
+    for mix_name, net_s in mix_specs:
         mp, ms = _mix_predictions(net_s, lgb_s, wn_weight=0.5)
         oof_store[mix_name] = (mp, ms, {"status": "OK (Mix)", "wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0})
 
-    # 5. Summary & per-lead comparisons vs baseline (and narrow_24_48_96)
-    base_phys, base_scal = oof_store["baseline"][0], oof_store["baseline"][1]
-    narrow_phys, narrow_scal = oof_store["narrow_24_48_96"][0], oof_store["narrow_24_48_96"][1]
+    # 5. Summary & per-lead comparisons vs reference model
+    ref_name = "narrow_no_land" if scaled_mode else "baseline"
+    base_phys, base_scal = oof_store[ref_name][0], oof_store[ref_name][1]
+    narrow_phys, narrow_scal = oof_store["narrow_no_land"][0] if scaled_mode else oof_store["narrow_24_48_96"][0], oof_store["narrow_no_land"][1] if scaled_mode else oof_store["narrow_24_48_96"][1]
     summary_rows: list[dict[str, Any]] = []
     per_lead_rows: list[dict[str, Any]] = []
 
-    ordered_models = [
-        "season_only",
-        "baseline",
-        "narrow_24_48_96",
-        "no_land_loss",
-        "narrow_no_land",
-        "narrow_no_land_coral",
-        "lightgbm_toscale_reg",
-        "mix_narrow",
-        "mix_no_land",
-        "mix_narrow_no_land",
-        "mix_narrow_no_land_coral",
-        "mix_two_nets",
-    ]
+    ordered_models = (
+        ["season_only", "narrow_no_land", "small_no_land", "lightgbm_toscale_reg", "mix_narrow_no_land", "mix_small_no_land", "mix_two_nets"]
+        if scaled_mode
+        else [
+            "season_only",
+            "baseline",
+            "narrow_24_48_96",
+            "no_land_loss",
+            "narrow_no_land",
+            "narrow_no_land_coral",
+            "lightgbm_toscale_reg",
+            "mix_narrow",
+            "mix_no_land",
+            "mix_narrow_no_land",
+            "mix_narrow_no_land_coral",
+            "mix_two_nets",
+        ]
+    )
     for mname in ordered_models:
         p_phys, p_scal, meta = oof_store[mname]
         row: dict[str, Any] = {
@@ -769,7 +794,7 @@ def run_stage3_dev_suite(
             row[f"{g_name}_delta_base_toscale"] = round(m6_s["delta_mean_r2"], 4)
             row[f"{g_name}_pos_folds_phys"] = int(pos_folds)
 
-            if mname not in ("season_only", "baseline", "lightgbm_toscale_reg"):
+            if mname not in ("season_only", ref_name, "lightgbm_toscale_reg"):
                 if g_name in ("NO2", "CO") and (m6_p["delta_lo"] > 0.0 or (m6_p["delta_mean_r2"] >= STEP2_KEEP_REJECT_RULE["min_gain_if_not_95ci"] and pos_folds >= STEP2_KEEP_REJECT_RULE["min_positive_folds"])):
                     pass_gain = True
                 if m6_p["delta_mean_r2"] < STEP2_KEEP_REJECT_RULE["max_other_gas_regression"] or m6_p["delta_lo"] < -0.05:
@@ -790,27 +815,31 @@ def run_stage3_dev_suite(
                     }
                 )
 
-        if mname in ("season_only", "baseline", "lightgbm_toscale_reg"):
+        if mname in ("season_only", ref_name, "lightgbm_toscale_reg"):
             row["verdict"] = mname.upper()
         else:
             row["verdict"] = "KEEP" if (pass_gain and no_hurt) else "REJECT"
         summary_rows.append(row)
 
     # 6. Ceteris-paribus CORAL verdict (`narrow_no_land_coral` vs `narrow_no_land`)
-    coral_eval, coral_region_rows = _evaluate_coral_ceteris_paribus(
-        y_oof_phys=y_oof_phys,
-        y_oof_scal=y_oof_scal,
-        before_phys=oof_store["narrow_no_land"][0],
-        before_scal=oof_store["narrow_no_land"][1],
-        after_phys=oof_store["narrow_no_land_coral"][0],
-        after_scal=oof_store["narrow_no_land_coral"][1],
-        sea_phys=oof_store["season_only"][0],
-        sea_scal=oof_store["season_only"][1],
-        countries_oof=countries_oof,
-        tiles_oof=tiles_oof,
-        n_boot=n_boot,
-        seed=seed,
-    )
+    if not scaled_mode and "narrow_no_land_coral" in oof_store:
+        coral_eval, coral_region_rows = _evaluate_coral_ceteris_paribus(
+            y_oof_phys=y_oof_phys,
+            y_oof_scal=y_oof_scal,
+            before_phys=oof_store["narrow_no_land"][0],
+            before_scal=oof_store["narrow_no_land"][1],
+            after_phys=oof_store["narrow_no_land_coral"][0],
+            after_scal=oof_store["narrow_no_land_coral"][1],
+            sea_phys=oof_store["season_only"][0],
+            sea_scal=oof_store["season_only"][1],
+            countries_oof=countries_oof,
+            tiles_oof=tiles_oof,
+            n_boot=n_boot,
+            seed=seed,
+        )
+    else:
+        coral_eval = {"overall_adopt_coral": False, "skipped_scaled_mode": bool(scaled_mode)}
+        coral_region_rows = []
 
     # 7. Predict early_idx + val_idx log_var & shortcut probes on `narrow_no_land`
     nnl_var = [v for v in variants if v["name"] == "narrow_no_land"][0]
@@ -899,7 +928,8 @@ def run_stage3_dev_suite(
     )
 
     return {
-        "mode": "stage3_combined_mix_coral_cqr_dev",
+        "mode": "scaled_300p_dev" if scaled_mode else "stage3_combined_mix_coral_cqr_dev",
+        "n_eligible_tiles": int(kfolds["n_eligible_tiles"]),
         "checkpoints_seeded_from_input": int(n_seeded),
         "actual_device_gpu_hours": round(total_device_s / 3600.0, 4),
         "total_wall_s": round(time.perf_counter() - t_suite0, 2),

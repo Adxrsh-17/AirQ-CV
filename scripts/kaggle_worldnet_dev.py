@@ -61,6 +61,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--step1-cpu", action="store_true", help="Run Step 1 CPU audit, 5-fold tile CV splits, and to_scale LightGBM only.")
     p.add_argument("--step2-gpu", action="store_true", help="Run Step 2 WorldNet Small 5-fold GPU ablations with checkpoints.")
     p.add_argument("--stage3-gpu", action="store_true", help="Run Stage 3 (combined winner, Mix, CORAL, Split CQR, probes & curve).")
+    p.add_argument("--scaled-gpu", action="store_true", help="Run lean 300-place scaled GPU evaluation (narrow_no_land + small_no_land + Mix + SplitCQR).")
     p.add_argument("--coral-weight", type=float, default=0.5, help="Deep CORAL weight for `narrow_no_land_coral` vs 0.0.")
     p.add_argument("--max-cqr-rows", type=int, default=120_000)
     p.add_argument("--cqr-epochs", type=int, default=25)
@@ -181,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[Step 2 GPU] Passed: {step2_res['passed_settings']} | Recommended: {step2_res['recommended_setup']}")
         return 0
 
-    if args.stage3_gpu:
+    if args.stage3_gpu or args.scaled_gpu:
         kfolds = build_fixed_dev_tile_kfolds(ds, n_folds=5, buffer_km=250.0, seed=2026)
         s3 = run_stage3_dev_suite(
             ds=ds,
@@ -198,18 +199,20 @@ def main(argv: list[str] | None = None) -> int:
             seed=2026,
             cpu_only=args.cpu_only,
             run_split_cqr=(not args.skip_cqr),
-            run_scale_curve=(not args.skip_scale_curve),
+            run_scale_curve=(False if args.scaled_gpu else (not args.skip_scale_curve)),
+            scaled_mode=bool(args.scaled_gpu),
         )
-        (out_dir / "stage3_dev_results.json").write_text(json.dumps(s3, indent=2), encoding="utf-8")
-        pd.DataFrame(s3["summary_table"]).to_csv(out_dir / "stage3_summary.csv", index=False)
-        pd.DataFrame(s3["per_lead_table"]).to_csv(out_dir / "stage3_per_lead.csv", index=False)
-        pd.DataFrame(s3["cqr_coverage_table"]).to_csv(out_dir / "stage3_cqr_coverage.csv", index=False)
-        pd.DataFrame(s3["coral_region_rows"]).to_csv(out_dir / "stage3_coral_regions.csv", index=False)
-        pd.DataFrame(s3["shortcut_probes"]).to_csv(out_dir / "stage3_shortcut_probes.csv", index=False)
-        pd.DataFrame(s3["within_vs_cross_place"]).to_csv(out_dir / "stage3_within_vs_cross.csv", index=False)
-        pd.DataFrame(s3["train_tile_scaling_curve"]).to_csv(out_dir / "stage3_scale_curve.csv", index=False)
+        prefix = "scaled300" if args.scaled_gpu else "stage3"
+        (out_dir / f"{prefix}_dev_results.json").write_text(json.dumps(s3, indent=2), encoding="utf-8")
+        pd.DataFrame(s3["summary_table"]).to_csv(out_dir / f"{prefix}_summary.csv", index=False)
+        pd.DataFrame(s3["per_lead_table"]).to_csv(out_dir / f"{prefix}_per_lead.csv", index=False)
+        pd.DataFrame(s3["cqr_coverage_table"]).to_csv(out_dir / f"{prefix}_cqr_coverage.csv", index=False)
+        pd.DataFrame(s3["coral_region_rows"]).to_csv(out_dir / f"{prefix}_coral_regions.csv", index=False)
+        pd.DataFrame(s3["shortcut_probes"]).to_csv(out_dir / f"{prefix}_shortcut_probes.csv", index=False)
+        pd.DataFrame(s3["within_vs_cross_place"]).to_csv(out_dir / f"{prefix}_within_vs_cross.csv", index=False)
+        pd.DataFrame(s3["train_tile_scaling_curve"]).to_csv(out_dir / f"{prefix}_scale_curve.csv", index=False)
         print(
-            f"[Stage 3] GPU-h={s3['actual_device_gpu_hours']} | "
+            f"[{prefix.upper()}] tiles={s3['n_eligible_tiles']} | GPU-h={s3['actual_device_gpu_hours']} | "
             f"adopt_coral={s3['coral_evaluation']['overall_adopt_coral']} | "
             f"rows: summary={len(s3['summary_table'])}, cqr={len(s3['cqr_coverage_table'])}"
         )

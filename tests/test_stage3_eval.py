@@ -114,3 +114,26 @@ def test_stage3_cli_end_to_end(tmp_path: Path):
     assert probes == {"total", "land_only", "no_past_images", "other_date", "blue_other_date", "other_place", "no_sun"}
     assert len(res["within_vs_cross_place"]) > 0
     assert {r["train_tile_fraction"] for r in res["train_tile_scaling_curve"]} == {0.25, 0.5, 0.75, 1.0}
+
+    # Also verify lean `--scaled-gpu` mode (used once 300 places finish)
+    out_scaled = tmp_path / "scaled300_out"
+    rc_s = kaggle_worldnet_main([
+        "--tile-dirs", str(s0),
+        "--out-dir", str(out_scaled),
+        "--scaled-gpu",
+        "--step2-epochs", "1",
+        "--step2-patience", "2",
+        "--lgbm-estimators", "8",
+        "--max-cqr-rows", "1000",
+        "--cqr-epochs", "2",
+        "--n-boot", "20",
+        "--cpu-only",
+    ])
+    assert rc_s == 0
+    s_res = json.loads((out_scaled / "scaled300_dev_results.json").read_text(encoding="utf-8"))
+    assert s_res["mode"] == "scaled_300p_dev"
+    assert {r["model"] for r in s_res["summary_table"]} == {
+        "season_only", "narrow_no_land", "small_no_land", "lightgbm_toscale_reg",
+        "mix_narrow_no_land", "mix_small_no_land", "mix_two_nets",
+    }
+    assert s_res["train_tile_scaling_curve"] == []
