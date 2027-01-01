@@ -14,6 +14,7 @@ Stage 3 (Dev Validation Only, 85 tiles, 5-fold >= 250 km spatial CV):
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
 import gc
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ from calibration.cqr import (
 from domain_adapt.coral import negative_transfer_guard, per_region_bias_audit
 from phase0.baselines import SeasonOnlyBaseline
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
+from phase0.splits import FIXED_UNSEEN_TEST_COUNTRIES, spatial_buffer_mask, temporal_split_mask
 from worldnet.ablation_step2 import (
     STEP2_KEEP_REJECT_RULE,
     STEP2_VARIANTS,
@@ -763,6 +765,197 @@ def _run_train_tile_scaling_curve(
     return rows
 
 
+def _export_stage3_audit_tables(
+    ds: dict[str, Any],
+    kfolds: dict[str, Any],
+    out_path: Path,
+    y_oof_phys: np.ndarray,
+    oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]],
+    oof_scene_idx: np.ndarray,
+    oof_cell_y: np.ndarray,
+    oof_cell_x: np.ndarray,
+    oof_fold: np.ndarray,
+    max_pred_rows: int = 250_000,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Export Q12 audit artifacts (`tiles.csv`, `sample_metadata.csv.gz`, `predictions_sample.csv.gz`).
+
+    Strict invariant: unseen test countries (`AUS, KOR, ARG, EGY, TUR`) only appear in `tiles.csv`
+    as excluded status rows from tile metadata — no targets or predictions are ever evaluated on them.
+    """
+    out_path.mkdir(parents=True, exist_ok=True)
+    days_arr = np.asarray(ds["days"], dtype=np.int64)
+    c_arr = np.char.upper(np.asarray(ds["countries"], dtype=str))
+    t_ids = np.asarray(ds["tile_ids"], dtype=str)
+    places = np.asarray(ds["place"], dtype=np.int64)
+
+    t_mask = temporal_split_mask(days_arr, dev_end_yyyymmdd=20241231)["is_dev"]
+    is_unseen = np.isin(c_arr, list(FIXED_UNSEEN_TEST_COUNTRIES))
+    near_unseen = spatial_buffer_mask(ds["lat"], ds["lon"], is_unseen, buffer_km=float(kfolds["buffer_km"]))
+
+    val_fold_by_tile: dict[str, int] = {}
+    val_scene_fold: list[tuple[int, int]] = []
+    for fi in kfolds["folds"]:
+        f_num = int(fi["fold"])
+        for tname in fi["val_tiles"]:
+            val_fold_by_tile[str(tname)] = f_num
+        for s_i in fi["val_idx"]:
+            val_scene_fold.append((int(s_i), f_num))
+
+    # Count OOF valid cells per tile
+    u_oof_tiles, u_oof_cnts = np.unique(t_ids[oof_scene_idx], return_counts=True)
+    oof_cnt_map = {str(t): int(c) for t, c in zip(u_oof_tiles, u_oof_cnts)}
+
+    # 1. tiles.csv (all non-IND tiles loaded in ds, with explicit exclusion/fold status)
+    tile_rows: list[dict[str, Any]] = []
+    for tm in ds.get("tile_meta", ()):
+        p_id = int(tm["place"])
+        tname = str(tm["tile"])
+        sc_m = places == p_id
+        d_sub = days_arr[sc_m]
+        n_dev = int((sc_m & t_mask).sum())
+        if tname in val_fold_by_tile:
+            status = "eligible_dev"
+            cv_fold = int(val_fold_by_tile[tname])
+        elif bool(np.any(is_unseen[sc_m])):
+            status = "excluded_unseen_test_country"
+            cv_fold = -1
+        elif bool(np.any(near_unseen[sc_m])):
+            status = "excluded_buffer_near_unseen"
+            cv_fold = -1
+        else:
+            status = "excluded_post2024_only"
+            cv_fold = -1
+
+        tile_rows.append(
+            {
+                "tile_id": tname,
+                "place": p_id,
+                "country": str(tm["country"]),
+                "kind": str(tm["kind"]),
+                "lat": round(float(tm["lat"]), 6),
+                "lon": round(float(tm["lon"]), 6),
+                "n_total_scenes": int(tm["n_dates"]),
+                "n_dev_scenes": n_dev,
+                "n_post2024_scenes": int(tm["n_dates"]) - n_dev,
+                "min_day": int(d_sub.min()) if len(d_sub) else -1,
+                "max_day": int(d_sub.max()) if len(d_sub) else -1,
+                "status": status,
+                "cv_val_fold": cv_fold,
+                "n_oof_valid_cells": oof_cnt_map.get(tname, 0),
+            }
+        )
+    tiles_path = out_path / "tiles.csv"
+    pd.DataFrame(tile_rows).to_csv(tiles_path, index=False)
+
+    # Precompute n_past_scenes per eligible scene index using days in same tile
+    n_past_by_scene = np.zeros(len(days_arr), dtype=np.int32)
+    for tm in ds.get("tile_meta", ()):
+        sc_idx = np.where(places == int(tm["place"]))[0]
+        if len(sc_idx) == 0:
+            continue
+        d_sc = days_arr[sc_idx]
+        # sorted count of strictly earlier scenes on that tile
+        for k_i, s_i in enumerate(sc_idx):
+            n_past_by_scene[s_i] = int((d_sc < days_arr[s_i]).sum())
+
+    # 2. sample_metadata.csv.gz (every eligible OOF dev scene, NEVER unseen test countries)
+    scene_rows: list[dict[str, Any]] = []
+    cutoff_2024 = dt.date(2024, 12, 31)
+    for s_i, f_num in sorted(val_scene_fold, key=lambda x: (x[1], x[0])):
+        d_int = int(days_arr[s_i])
+        d_date = dt.date(d_int // 10000, (d_int % 10000) // 100, d_int % 100)
+        c_grid = ds["C"][s_i]
+        valid_c = c_grid > 0
+        n_clear = int(valid_c.sum())
+        row_s: dict[str, Any] = {
+            "scene_idx": int(s_i),
+            "tile_id": str(t_ids[s_i]),
+            "country": str(c_arr[s_i]),
+            "cv_val_fold": int(f_num),
+            "day": d_int,
+            "curve_tier": int(ds["curve_tier"][s_i]) if "curve_tier" in ds else -1,
+            "fine_ok": bool(ds["fine_ok"][s_i]),
+            "n_clear_cells": n_clear,
+            "clear_frac": round(float(n_clear) / 400.0, 4),
+            "n_past_scenes": int(n_past_by_scene[s_i]),
+            "past_valid_frac": round(float(np.isfinite(ds["Hm"][s_i, 0][valid_c]).mean()) if n_clear > 0 else 0.0, 4),
+        }
+        for h_idx, h_days in enumerate(HORIZONS_DAYS):
+            end_date = d_date + dt.timedelta(days=int(h_days) + 2)
+            row_s[f"target_end_day_l{int(h_days)}"] = int(end_date.strftime("%Y%m%d"))
+            row_s[f"crosses_2025_l{int(h_days)}"] = bool(end_date > cutoff_2024)
+            for g_idx, g_name in enumerate(GASES):
+                y_sub = ds["Y"][s_i, h_idx, g_idx][valid_c]
+                row_s[f"n_valid_{g_name}_l{int(h_days)}"] = int(np.isfinite(y_sub).sum())
+        scene_rows.append(row_s)
+
+    samples_path = out_path / "sample_metadata.csv.gz"
+    pd.DataFrame(scene_rows).to_csv(samples_path, index=False, compression="gzip")
+
+    # 3. predictions_sample.csv.gz (all OOF cells if <= max_pred_rows, else stratified evenly per tile)
+    n_oof = len(y_oof_phys)
+    if n_oof <= max_pred_rows:
+        pick = np.arange(n_oof, dtype=np.int64)
+    else:
+        rng = np.random.default_rng(seed)
+        tile_oof = t_ids[oof_scene_idx]
+        u_t = np.unique(tile_oof)
+        per_t = max(1, max_pred_rows // max(1, len(u_t)))
+        picks = []
+        for tname in u_t:
+            idx_t = np.where(tile_oof == tname)[0]
+            if len(idx_t) <= per_t:
+                picks.append(idx_t)
+            else:
+                picks.append(np.sort(rng.choice(idx_t, size=per_t, replace=False)))
+        pick = np.sort(np.concatenate(picks))[:max_pred_rows]
+
+    sc_pick = oof_scene_idx[pick]
+    cy_pick = oof_cell_y[pick]
+    cx_pick = oof_cell_x[pick]
+    pred_df_data: dict[str, Any] = {
+        "oof_row_idx": pick,
+        "scene_idx": sc_pick,
+        "tile_id": t_ids[sc_pick],
+        "country": c_arr[sc_pick],
+        "cv_val_fold": oof_fold[pick],
+        "day": days_arr[sc_pick],
+        "cell_y": cy_pick,
+        "cell_x": cx_pick,
+        "clear_px": ds["C"][sc_pick, cy_pick, cx_pick].astype(np.int16),
+        "fine_ok": ds["fine_ok"][sc_pick].astype(bool),
+        "n_past_scenes": n_past_by_scene[sc_pick],
+    }
+    for h_idx, h_days in enumerate(HORIZONS_DAYS):
+        for g_idx, g_name in enumerate(GASES):
+            pred_df_data[f"y_true_{g_name}_l{int(h_days)}"] = np.round(y_oof_phys[pick, h_idx, g_idx], 6)
+
+    export_models = [
+        m for m in ("season_only", "narrow_no_land", "small_no_land", "lightgbm_toscale_reg", "mix_narrow_no_land", "mix_two_nets")
+        if m in oof_store
+    ]
+    for mname in export_models:
+        p_phys_m = oof_store[mname][0]
+        for h_idx, h_days in enumerate(HORIZONS_DAYS):
+            for g_idx, g_name in enumerate(GASES):
+                pred_df_data[f"pred_{mname}_{g_name}_l{int(h_days)}"] = np.round(p_phys_m[pick, h_idx, g_idx], 6)
+
+    preds_path = out_path / "predictions_sample.csv.gz"
+    pd.DataFrame(pred_df_data).to_csv(preds_path, index=False, compression="gzip")
+
+    return {
+        "tiles_csv": str(tiles_path),
+        "n_tiles_rows": len(tile_rows),
+        "sample_metadata_csv_gz": str(samples_path),
+        "n_sample_metadata_scenes": len(scene_rows),
+        "predictions_sample_csv_gz": str(preds_path),
+        "n_prediction_rows_exported": int(len(pick)),
+        "n_total_oof_rows": int(n_oof),
+        "exported_models": export_models,
+    }
+
+
 def run_stage3_dev_suite(
     ds: dict[str, Any],
     kfolds: dict[str, Any],
@@ -780,6 +973,8 @@ def run_stage3_dev_suite(
     run_split_cqr: bool = True,
     run_scale_curve: bool = True,
     scaled_mode: bool = False,
+    export_audit: bool = True,
+    max_export_rows: int = 250_000,
 ) -> dict[str, Any]:
     """Run complete Stage 3 Dev Suite (or lean `--scaled-gpu` 300-place suite) on 5-fold >= 250 km dev CV."""
     t_suite0 = time.perf_counter()
@@ -791,10 +986,13 @@ def run_stage3_dev_suite(
 
     # 1. Ground truth & fold slices
     y_phys_list, y_scal_list, tile_list, ctry_list, fold_cell_slices = [], [], [], [], []
+    oof_sc_list, oof_cy_list, oof_cx_list, oof_f_list = [], [], [], []
     offset = 0
     for fi in kfolds["folds"]:
+        f_num = int(fi["fold"])
         va_idx = np.asarray(fi["val_idx"], dtype=np.int64)
         valid_va = ds["C"][va_idx] > 0
+        sc_loc, cy_loc, cx_loc = np.where(valid_va)
         yp = np.moveaxis(ds["Y"][va_idx], (1, 2), (-2, -1))[valid_va]
         ys = to_scale(yp.astype(np.float64), lib=np).astype(np.float32)
         t_va = np.broadcast_to(ds["tile_ids"][va_idx][:, None, None], valid_va.shape)[valid_va]
@@ -803,13 +1001,22 @@ def run_stage3_dev_suite(
         y_scal_list.append(ys)
         tile_list.append(t_va)
         ctry_list.append(c_va)
-        fold_cell_slices.append((int(fi["fold"]), slice(offset, offset + len(yp))))
+        oof_sc_list.append(va_idx[sc_loc].astype(np.int32))
+        oof_cy_list.append(cy_loc.astype(np.uint8))
+        oof_cx_list.append(cx_loc.astype(np.uint8))
+        oof_f_list.append(np.full(len(yp), f_num, dtype=np.int8))
+        fold_cell_slices.append((f_num, slice(offset, offset + len(yp))))
         offset += len(yp)
 
     y_oof_phys = np.concatenate(y_phys_list, axis=0)
     y_oof_scal = np.concatenate(y_scal_list, axis=0)
     tiles_oof = np.concatenate(tile_list, axis=0)
     countries_oof = np.concatenate(ctry_list, axis=0)
+    oof_scene_idx = np.concatenate(oof_sc_list, axis=0)
+    oof_cell_y = np.concatenate(oof_cy_list, axis=0)
+    oof_cell_x = np.concatenate(oof_cx_list, axis=0)
+    oof_fold = np.concatenate(oof_f_list, axis=0)
+    del y_phys_list, y_scal_list, tile_list, ctry_list, oof_sc_list, oof_cy_list, oof_cx_list, oof_f_list
 
     # 2. Load/train WorldNet variants (seeded baseline/narrow/no_land + narrow_no_land + narrow_no_land_coral)
     oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
@@ -1044,6 +1251,23 @@ def run_stage3_dev_suite(
         coral_eval = {"overall_adopt_coral": False, "skipped_scaled_mode": bool(scaled_mode)}
         coral_region_rows = []
 
+    # Export Q12 audit metadata & row-level OOF predictions before freeing oof_store
+    audit_exports: dict[str, Any] = {}
+    if export_audit:
+        audit_exports = _export_stage3_audit_tables(
+            ds=ds,
+            kfolds=kfolds,
+            out_path=out_path,
+            y_oof_phys=y_oof_phys,
+            oof_store=oof_store,
+            oof_scene_idx=oof_scene_idx,
+            oof_cell_y=oof_cell_y,
+            oof_cell_x=oof_cell_x,
+            oof_fold=oof_fold,
+            max_pred_rows=max_export_rows,
+            seed=seed,
+        )
+
     # Keep only the 3 arrays still needed by Steps 7 & 8, freeing ~3.5-4.5 GB before SplitCQR
     tot_p = oof_store["narrow_no_land"][0]
     wn_oof_scal = oof_store["narrow_no_land"][1]
@@ -1168,4 +1392,5 @@ def run_stage3_dev_suite(
         "shortcut_probes": probe_rows,
         "within_vs_cross_place": within_cross_rows,
         "train_tile_scaling_curve": scale_curve_rows,
+        "audit_exports": audit_exports,
     }

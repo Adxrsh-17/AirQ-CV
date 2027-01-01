@@ -137,3 +137,20 @@ def test_stage3_cli_end_to_end(tmp_path: Path):
         "mix_narrow_no_land", "mix_small_no_land", "mix_two_nets",
     }
     assert s_res["train_tile_scaling_curve"] == []
+
+    # Verify Q12 audit exports (tiles.csv, sample_metadata.csv.gz, predictions_sample.csv.gz) & unseen-country guard
+    import pandas as pd
+    tiles_df = pd.read_csv(out_scaled / "tiles.csv")
+    assert "w_IND_1" not in set(tiles_df["tile_id"])
+    assert (tiles_df["status"] == "eligible_dev").all()
+    assert set(tiles_df["cv_val_fold"]) == {0, 1, 2, 3, 4}
+
+    samples_df = pd.read_csv(out_scaled / "sample_metadata.csv.gz")
+    assert "crosses_2025_l120" in samples_df.columns
+    assert "n_past_scenes" in samples_df.columns
+    assert len(samples_df) == int((tiles_df["n_dev_scenes"]).sum())
+
+    preds_df = pd.read_csv(out_scaled / "predictions_sample.csv.gz")
+    assert len(preds_df) == s_res["audit_exports"]["n_prediction_rows_exported"]
+    assert {"y_true_NO2_l0", "pred_narrow_no_land_NO2_l0", "pred_mix_narrow_no_land_CO_l30"} <= set(preds_df.columns)
+    assert "IND" not in set(preds_df["country"])

@@ -67,6 +67,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cqr-epochs", type=int, default=25)
     p.add_argument("--skip-cqr", action="store_true", help="Skip SplitCQRCalibrator neural fit inside Stage 3.")
     p.add_argument("--skip-scale-curve", action="store_true", help="Skip 25/50/75/100% tile scaling curve inside Stage 3.")
+    p.add_argument("--skip-audit-export", action="store_true", help="Skip writing tiles.csv, sample_metadata.csv.gz, and predictions_sample.csv.gz.")
+    p.add_argument("--max-export-rows", type=int, default=250_000, help="Max OOF cell rows written to predictions_sample.csv.gz.")
     p.add_argument("--variants", nargs="+", default=None, help="Subset of Step 2 variant names (e.g., baseline).")
     p.add_argument("--skip-lgbm", action="store_true", help="Skip LightGBM inside Step 2 (e.g., during Stage 2a baseline check).")
     p.add_argument("--dev-only", action="store_true", default=True, help="Mandatory dev-only guard (excludes IND & unseen countries).")
@@ -201,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
             run_split_cqr=(not args.skip_cqr),
             run_scale_curve=(False if args.scaled_gpu else (not args.skip_scale_curve)),
             scaled_mode=bool(args.scaled_gpu),
+            export_audit=(not args.skip_audit_export),
+            max_export_rows=args.max_export_rows,
         )
         prefix = "scaled300" if args.scaled_gpu else "stage3"
         (out_dir / f"{prefix}_dev_results.json").write_text(json.dumps(s3, indent=2), encoding="utf-8")
