@@ -1,6 +1,7 @@
 """Locked spatial, country-holdout, and forward temporal splits with zero crutch validation."""
 from __future__ import annotations
 
+import datetime as dt
 from typing import Iterable, Sequence
 import numpy as np
 
@@ -104,6 +105,51 @@ def spatial_buffer_mask(
         d_lon = (u_lon[s:e, None] - t_lon[None, :]) * 111.0 * cos_lat[s:e, None]
         out_u[s:e] = (np.hypot(d_lat, d_lon) < float(buffer_km)).any(axis=1)
     return out_u[inv]
+
+
+def _parse_calendar_date(val) -> dt.date:
+    if isinstance(val, dt.datetime):
+        return val.date()
+    if isinstance(val, dt.date):
+        return val
+    s = str(val).strip().replace("-", "")
+    if len(s) < 8 or not s[:8].isdigit():
+        raise ValueError(f"Cannot parse calendar date from {val!r}")
+    return dt.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+
+
+def label_cutoff_rule_dict(cutoff_date: dt.date = dt.date(2024, 12, 31)) -> dict[str, str]:
+    iso = cutoff_date.isoformat()
+    return {
+        "cutoff_date": iso,
+        "lead_0": f"image_date <= {iso}",
+        "other_leads": f"image_date + (lead + 2) days <= {iso}",
+    }
+
+
+def label_cutoff_mask(
+    days: Sequence[int | str | dt.date],
+    leads_days: Sequence[int] = (0, 5, 15, 30, 60, 120),
+    cutoff_date: dt.date = dt.date(2024, 12, 31),
+) -> np.ndarray:
+    """
+    Real-calendar-date per-(scene, lead) validity mask:
+      - lead == 0: image_date <= cutoff_date
+      - lead >  0: image_date + timedelta(days=lead + 2) <= cutoff_date
+    Returns bool array of shape `(len(days), len(leads_days))`.
+    """
+    n_s = len(days)
+    n_l = len(leads_days)
+    out = np.zeros((n_s, n_l), dtype=bool)
+    parsed = [_parse_calendar_date(d) for d in days]
+    for h_idx, h_days in enumerate(leads_days):
+        h_int = int(h_days)
+        if h_int == 0:
+            out[:, h_idx] = [d <= cutoff_date for d in parsed]
+        else:
+            delta = dt.timedelta(days=h_int + 2)
+            out[:, h_idx] = [(d + delta) <= cutoff_date for d in parsed]
+    return out
 
 
 def _to_yyyymmdd(val) -> int:

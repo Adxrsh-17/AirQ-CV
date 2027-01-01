@@ -16,10 +16,12 @@ Variants (all independent single-change ablations vs `baseline`; no combined set
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
 import glob
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import time
 from typing import Any, Sequence
 import numpy as np
@@ -27,6 +29,7 @@ import torch
 
 from domain_adapt.coral import coral_loss
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
+from phase0.splits import label_cutoff_rule_dict
 from worldnet.architecture import (
     BLUE_BAND_INDICES,
     GASES,
@@ -186,17 +189,59 @@ def _slice_batch_bands(
 
 
 def _seed_input_checkpoints(ckpt_dir: Path) -> int:
-    """Copy any pre-existing fold checkpoints from `/kaggle/input/**/checkpoints_step2/*.pt` into `ckpt_dir`."""
-    copied = 0
-    if not os.path.isdir("/kaggle/input"):
-        return 0
+    """Disabled per Fix 4: never reuse old checkpoints from `/kaggle/input`."""
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    for fp in sorted(glob.glob("/kaggle/input/**/checkpoints_step2/*.pt", recursive=True)):
-        dst = ckpt_dir / os.path.basename(fp)
-        if not dst.exists():
-            shutil.copy2(fp, dst)
-            copied += 1
-    return copied
+    return 0
+
+
+def current_git_commit() -> str:
+    """Return current git HEAD SHA for strict checkpoint provenance."""
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        sha = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+        if sha:
+            return sha
+    except Exception:
+        pass
+    return str(os.environ.get("AIRQ_COMMIT_HASH", "unknown"))
+
+
+def build_checkpoint_signature(
+    fold_info: dict[str, Any],
+    variant: dict[str, Any],
+    scale_name: str,
+    label_rule: dict[str, Any],
+    commit_hash: str,
+    seed: int,
+) -> dict[str, Any]:
+    return {
+        "variant": str(variant["name"]),
+        "scale_name": str(scale_name),
+        "fold": int(fold_info["fold"]),
+        "train_tile_ids": sorted(str(t) for t in fold_info.get("train_tiles", ())),
+        "early_tile_ids": sorted(str(t) for t in fold_info.get("early_tiles", ())),
+        "val_tile_ids": sorted(str(t) for t in fold_info.get("val_tiles", ())),
+        "label_rule": dict(label_rule),
+        "commit_hash": str(commit_hash),
+        "seed": int(seed),
+    }
+
+
+def load_verified_checkpoint(ckpt_path: Path, expected_sig: dict[str, Any]) -> dict[str, Any]:
+    """Load checkpoint iff all signature fields (tiles, fold, label rule, commit) match exactly."""
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if not saved.get("completed"):
+        raise RuntimeError(f"Checkpoint {ckpt_path} is incomplete; refusing to load.")
+    sig = saved.get("checkpoint_signature")
+    if not isinstance(sig, dict):
+        raise RuntimeError(f"Checkpoint {ckpt_path} lacks mandatory checkpoint_signature; refusing to load legacy checkpoint.")
+    for k, exp_v in expected_sig.items():
+        if k not in sig or sig[k] != exp_v:
+            raise RuntimeError(
+                f"Checkpoint signature mismatch at {ckpt_path} for '{k}': "
+                f"saved={sig.get(k)!r} != expected={exp_v!r}"
+            )
+    return saved
 
 
 def _extract_valid_v_cells(v_map: torch.Tensor, clear_mask: torch.Tensor, max_cells: int = 1024) -> torch.Tensor:
@@ -218,14 +263,26 @@ def _run_one_fold_variant(
     checkpoint_dir: Path,
     device: str,
     seed: int,
+    scale_name: str = "default",
+    label_rule: dict[str, Any] | None = None,
+    commit_hash: str | None = None,
+    label_cutoff_date: dt.date | None = dt.date(2024, 12, 31),
 ) -> dict[str, Any]:
     f = int(fold_info["fold"])
     vname = str(variant["name"])
+    eff_rule = dict(label_rule) if label_rule is not None else (label_cutoff_rule_dict(label_cutoff_date) if label_cutoff_date is not None else {"cutoff_date": "none"})
+    eff_commit = str(commit_hash) if commit_hash is not None else current_git_commit()
+    expected_sig = build_checkpoint_signature(
+        fold_info=fold_info,
+        variant=variant,
+        scale_name=scale_name,
+        label_rule=eff_rule,
+        commit_hash=eff_commit,
+        seed=seed,
+    )
     ckpt_path = checkpoint_dir / f"{vname}_fold{f}.pt"
     if ckpt_path.exists():
-        saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if saved.get("completed"):
-            return saved
+        return load_verified_checkpoint(ckpt_path, expected_sig)
 
     t0 = time.perf_counter()
     dev = torch.device(device)
@@ -246,7 +303,7 @@ def _run_one_fold_variant(
     avg.load_state_dict(model.state_dict())
     avg.eval()
 
-    st_full = compute_train_stats(ds, tr_idx, dev)
+    st_full = compute_train_stats(ds, tr_idx, dev, label_cutoff_date=label_cutoff_date)
     dummy = {k: torch.empty(1, 36 if k == "F" else 18) for k in ("x", "cell", "S", "Hm", "Hs", "Hd", "F")}
     _, st_loss = _slice_batch_bands(dummy, st_full, shared_15)
 
@@ -281,7 +338,7 @@ def _run_one_fold_variant(
             while True:
                 try:
                     for sc, hpc in zip(np.array_split(sub, chunks), np.array_split(hp, chunks)):
-                        b_raw, y_t = build_batch(ds, sc, st_full, dev, train=True, rng=rng, hide_past=hpc)
+                        b_raw, y_t = build_batch(ds, sc, st_full, dev, train=True, rng=rng, hide_past=hpc, label_cutoff_date=label_cutoff_date)
                         b_in, _ = _slice_batch_bands(b_raw, st_full, shared_15)
                         t_sub = (
                             rng.choice(va_idx, size=min(len(sc), len(va_idx)), replace=False)
@@ -349,7 +406,7 @@ def _run_one_fold_variant(
                 for start in range(0, len(es_idx), bs):
                     sub = es_idx[start : start + bs]
                     hp = np.ones(len(sub), dtype=bool) if not use_hist else None
-                    b_raw, y_v = build_batch(ds, sub, st_full, dev, train=False, hide_past=hp)
+                    b_raw, y_v = build_batch(ds, sub, st_full, dev, train=False, hide_past=hp, label_cutoff_date=label_cutoff_date)
                     b_in, _ = _slice_batch_bands(b_raw, st_full, shared_15)
                     with torch.amp.autocast("cuda", enabled=amp_enabled):
                         out_v = avg(b_in)
@@ -388,7 +445,9 @@ def _run_one_fold_variant(
     )
     result = {
         "completed": True,
+        "checkpoint_signature": expected_sig,
         "variant": vname,
+        "scale_name": scale_name,
         "fold": f,
         "best_epoch": int(best_ep),
         "best_early_stop_norm_mse": float(best_es_mse),
@@ -426,7 +485,7 @@ def predict_fold_cells(
     shared_15 = bool(variant.get("shared_15_only", False))
     use_hist = bool(variant.get("use_history", True))
     if st_full is None:
-        st_full = compute_train_stats(ds, tr_idx, dev)
+        st_full = compute_train_stats(ds, tr_idx, dev, label_cutoff_date=label_cutoff_date)
     dummy = {k: torch.empty(1, 36 if k == "F" else 18) for k in ("x", "cell", "S", "Hm", "Hs", "Hd", "F")}
     _, st_loss = _slice_batch_bands(dummy, st_full, shared_15)
 

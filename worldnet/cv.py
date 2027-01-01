@@ -12,23 +12,86 @@ Strict invariants:
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import glob
 import json
 import os
+from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-from phase0.baselines import SeasonOnlyBaseline
+from phase0.baselines import SeasonOnlyBaseline, _doy_from_yyyymmdd, season_basis
 from phase0.eval_protocol import evaluate_multi_horizon, r2_score
 from phase0.splits import (
     FIXED_LOCKED_TEST_COUNTRIES,
     FIXED_UNSEEN_TEST_COUNTRIES,
     assert_no_crutch_features,
+    label_cutoff_mask,
+    label_cutoff_rule_dict,
     spatial_buffer_mask,
     temporal_split_mask,
 )
 from worldnet.architecture import GASES, HORIZONS_DAYS, LAND_BAND_INDICES, N_BANDS_18, from_scale, to_scale
+
+DEFAULT_INDIA_COORDS_FILE = Path(__file__).resolve().parents[1] / "configs" / "india_tile_coords.csv"
+
+
+def load_india_metadata_coords(india_coords_file: str | Path | None = DEFAULT_INDIA_COORDS_FILE) -> pd.DataFrame:
+    """
+    Load India tile `(tile_id, lat, lon)` coordinates strictly from a metadata CSV file.
+    Fails loudly if the file is missing, unreadable, empty, or contains invalid coordinates.
+    Never loads India target arrays (`Y`).
+    """
+    if not india_coords_file:
+        raise ValueError("india_coords_file must be provided and non-empty (refusing to run without India buffer metadata).")
+    path = Path(india_coords_file)
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Required India metadata coordinates file is missing: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"Required India metadata coordinates file is empty: {path}")
+    df = pd.read_csv(path)
+    if df.empty or "lat" not in df.columns or "lon" not in df.columns:
+        raise ValueError(f"India metadata file {path} is empty or missing required columns ('lat', 'lon').")
+    ok = np.isfinite(df["lat"].to_numpy(dtype=np.float64)) & np.isfinite(df["lon"].to_numpy(dtype=np.float64))
+    df = df.loc[ok].copy()
+    if df.empty:
+        raise ValueError(f"India metadata file {path} has 0 valid finite (lat, lon) coordinates.")
+    if "tile_id" not in df.columns:
+        df["tile_id"] = [f"IND_{i}" for i in range(len(df))]
+    df["tile_id"] = df["tile_id"].astype(str)
+    return df.reset_index(drop=True)
+
+
+def save_india_metadata_coords_from_dirs(india_tile_dirs: Sequence[str], out_file: str | Path) -> Path:
+    """
+    Scan `w_*.npz` files strictly for India metadata (`country`, `kind`, `lat`, `lon`) without
+    ever opening `Y`, `X`, or `scl`, and save deduplicated coordinates to `out_file`.
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    for root in india_tile_dirs:
+        if not root or not os.path.isdir(root):
+            continue
+        for fp in sorted(glob.glob(os.path.join(root, "**", "w_*.npz"), recursive=True)):
+            tname = os.path.basename(fp)[2:-4]
+            with np.load(fp, allow_pickle=False) as z:
+                ctry = str(z["country"]).upper()
+                if ctry != "IND":
+                    continue
+                if tname not in rows:
+                    rows[tname] = {
+                        "tile_id": tname,
+                        "country": "IND",
+                        "kind": str(z["kind"]) if "kind" in z else "",
+                        "lat": float(z["lat"]),
+                        "lon": float(z["lon"]),
+                    }
+    if not rows:
+        raise ValueError(f"No IND tile metadata found under {list(india_tile_dirs)}; refusing to write empty file.")
+    out_path = Path(out_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([rows[k] for k in sorted(rows)]).to_csv(out_path, index=False)
+    return out_path
 
 
 def geodesic_distance_km(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
@@ -169,42 +232,146 @@ def audit_missing_labels_by_gas_and_lead(ds: dict[str, Any], idx: np.ndarray | N
     return rows
 
 
-def build_fixed_dev_tile_kfolds(
+def _filter_eligible_tiles_with_india_buffer(
     ds: dict[str, Any],
-    n_folds: int = 5,
     buffer_km: float = 250.0,
-    early_stop_frac: float = 0.12,
-    min_early_stop_tiles: int = 3,
     dev_end_yyyymmdd: int = 20241231,
-    seed: int = 2026,
+    india_coords_file: str | Path | None = DEFAULT_INDIA_COORDS_FILE,
+    label_cutoff_date: dt.date | None = dt.date(2024, 12, 31),
 ) -> dict[str, Any]:
     """
-    Create fixed `n_folds` spatial CV folds strictly over non-IND, non-unseen-test dev tiles (`< 2025`):
-      - First removes any image `>= 20250101` and any tile belonging to `FIXED_LOCKED_TEST_COUNTRIES` (`IND`),
-        `FIXED_UNSEEN_TEST_COUNTRIES`, or within `buffer_km` of any unseen-test tile present in `ds`.
-      - Deterministically assigns clean dev tiles to folds `0..n_folds-1` (balanced by country count).
-      - For each fold `f`:
-          * `val_idx`   = scenes in fold `f` tiles (scoring fold)
-          * `pool`      = non-fold-`f` dev tiles with `min geodesic distance to val_tiles >= buffer_km`
-          * `early_idx` = `max(2, min(4, round(early_stop_frac * len(pool))))` tiles drawn deterministically
-                          from `pool` (NEVER touching `val_tiles`!)
-          * `train_idx` = remaining `pool` tiles
+    Filter loaded non-IND tiles and scenes against:
+      1) `FIXED_UNSEEN_TEST_COUNTRIES` (`AUS, KOR, ARG, EGY, TUR`)
+      2) `< buffer_km` geodesic distance to any unseen-test tile
+      3) `< buffer_km` geodesic distance to any India tile (from metadata file ONLY)
+      4) real-calendar `lead 0` date cutoff `image_date <= cutoff_date`
+    Logs exact removed tile IDs and distances.
     """
     c_arr = np.asarray(ds["countries"], dtype=str)
     if np.any(np.char.upper(c_arr) == "IND"):
-        raise RuntimeError("IND tiles detected in dev k-fold builder; keep IND strictly locked.")
+        raise RuntimeError("IND tiles detected in dev dataset; keep IND strictly excluded.")
 
-    t_mask = temporal_split_mask(ds["days"], dev_end_yyyymmdd=dev_end_yyyymmdd)["is_dev"]
+    ind_df = load_india_metadata_coords(india_coords_file)
+    ind_lat = ind_df["lat"].to_numpy(dtype=np.float64)
+    ind_lon = ind_df["lon"].to_numpy(dtype=np.float64)
+    ind_tids = ind_df["tile_id"].astype(str).tolist()
+
+    if label_cutoff_date is not None:
+        t_mask = label_cutoff_mask(ds["days"], leads_days=(0,), cutoff_date=label_cutoff_date)[:, 0]
+    else:
+        t_mask = temporal_split_mask(ds["days"], dev_end_yyyymmdd=dev_end_yyyymmdd)["is_dev"]
+
     is_unseen = np.isin(np.char.upper(c_arr), list(FIXED_UNSEEN_TEST_COUNTRIES))
     near_unseen = spatial_buffer_mask(ds["lat"], ds["lon"], is_unseen, buffer_km=buffer_km)
-    eligible_scene = t_mask & (~is_unseen) & (~near_unseen)
 
-    # Collapse eligible scenes to unique tile table
+    # Compute exact per-tile min distance to India metadata coordinates
+    all_tile_ids = sorted(set(ds["tile_ids"].tolist()))
+    near_india_tiles: set[str] = set()
+    india_buffer_removed: list[dict[str, Any]] = []
+    unseen_removed_tiles: list[dict[str, Any]] = []
+    near_unseen_removed_tiles: list[dict[str, Any]] = []
+    post_cutoff_removed_tiles: list[dict[str, Any]] = []
+    tile_inventory_rows: list[dict[str, Any]] = []
+
+    tile_min_ind_km: dict[str, float] = {}
+    tile_nearest_ind_id: dict[str, str] = {}
+    src_tiers = ds.get("source_tiers")
+
+    for tname in all_tile_ids:
+        sc_m = ds["tile_ids"] == tname
+        first_i = int(np.where(sc_m)[0][0])
+        ctry = str(c_arr[first_i]).upper()
+        lat_v = float(ds["lat"][first_i])
+        lon_v = float(ds["lon"][first_i])
+        src_tier = str(src_tiers[first_i]) if src_tiers is not None else "other"
+
+        d_ind_vec = geodesic_distance_km(np.array([lat_v]), np.array([lon_v]), ind_lat, ind_lon)[0]
+        j_min = int(np.argmin(d_ind_vec))
+        d_ind_min = float(d_ind_vec[j_min])
+        nearest_ind = ind_tids[j_min]
+        tile_min_ind_km[tname] = d_ind_min
+        tile_nearest_ind_id[tname] = nearest_ind
+
+        is_u = bool(np.any(is_unseen[sc_m]))
+        is_nu = bool(np.any(near_unseen[sc_m]))
+        is_ni = bool(d_ind_min < float(buffer_km))
+        has_dev_date = bool(np.any(t_mask[sc_m]))
+
+        if is_u:
+            status = "excluded_unseen_test_country"
+            unseen_removed_tiles.append({"tile_id": tname, "country": ctry, "lat": round(lat_v, 4), "lon": round(lon_v, 4), "dist_to_india_km": round(d_ind_min, 2)})
+        elif is_ni:
+            status = "excluded_buffer_near_india"
+            near_india_tiles.add(tname)
+            india_buffer_removed.append({
+                "tile_id": tname,
+                "country": ctry,
+                "lat": round(lat_v, 4),
+                "lon": round(lon_v, 4),
+                "nearest_india_tile": nearest_ind,
+                "dist_to_india_km": round(d_ind_min, 2),
+                "source_tier": src_tier,
+            })
+        elif is_nu:
+            status = "excluded_buffer_near_unseen"
+            near_unseen_removed_tiles.append({"tile_id": tname, "country": ctry, "lat": round(lat_v, 4), "lon": round(lon_v, 4)})
+        elif not has_dev_date:
+            status = "excluded_post_cutoff_only"
+            post_cutoff_removed_tiles.append({"tile_id": tname, "country": ctry})
+        else:
+            status = "eligible_dev"
+
+        tile_inventory_rows.append({
+            "tile_id": tname,
+            "country": ctry,
+            "source_tier": src_tier,
+            "lat": round(lat_v, 6),
+            "lon": round(lon_v, 6),
+            "n_total_scenes": int(sc_m.sum()),
+            "n_lead0_le_cutoff_scenes": int((sc_m & t_mask).sum()),
+            "min_dist_to_india_km": round(d_ind_min, 2),
+            "nearest_india_tile": nearest_ind,
+            "status": status,
+        })
+
+    if india_buffer_removed:
+        msg_items = [f"{r['tile_id']}({r['country']}:{r['dist_to_india_km']}km->IND:{r['nearest_india_tile']})" for r in india_buffer_removed]
+        print(f"[CV India Buffer] Removed {len(india_buffer_removed)} tiles within {buffer_km} km of India: {', '.join(msg_items)}", flush=True)
+    else:
+        print(f"[CV India Buffer] Checked against {len(ind_df)} India metadata tiles: 0 dev tiles within {buffer_km} km.", flush=True)
+
+    near_india_scene = np.isin(ds["tile_ids"], list(near_india_tiles)) if near_india_tiles else np.zeros(len(ds["days"]), dtype=bool)
+    eligible_scene = t_mask & (~is_unseen) & (~near_unseen) & (~near_india_scene)
     el_idx = np.where(eligible_scene)[0]
     if len(el_idx) == 0:
-        raise RuntimeError("No eligible dev scenes after excluding unseen test countries and post-2024 dates.")
+        raise RuntimeError("No eligible dev scenes after excluding unseen countries, buffers (<250 km unseen/India), and post-cutoff dates.")
 
     u_tiles = sorted(set(ds["tile_ids"][el_idx].tolist()))
+    min_el_ind = min(tile_min_ind_km[t] for t in u_tiles)
+    assert min_el_ind >= float(buffer_km) - 1e-6, f"India buffer leak detected: min_eligible_to_india_km={min_el_ind}"
+
+    return {
+        "eligible_scene": eligible_scene,
+        "el_idx": el_idx,
+        "u_tiles": u_tiles,
+        "ind_df": ind_df,
+        "tile_min_ind_km": tile_min_ind_km,
+        "india_buffer_removed": india_buffer_removed,
+        "unseen_removed_tiles": unseen_removed_tiles,
+        "near_unseen_removed_tiles": near_unseen_removed_tiles,
+        "post_cutoff_removed_tiles": post_cutoff_removed_tiles,
+        "tile_inventory_rows": tile_inventory_rows,
+        "min_eligible_to_india_km": round(min_el_ind, 2),
+    }
+
+
+def _assign_tiles_to_5_folds(
+    ds: dict[str, Any],
+    eligible_scene: np.ndarray,
+    u_tiles: list[str],
+    n_folds: int,
+    seed: int,
+) -> tuple[np.ndarray, dict[str, str], np.ndarray, np.ndarray]:
     tile_country: dict[str, str] = {}
     tile_lat: list[float] = []
     tile_lon: list[float] = []
@@ -216,16 +383,45 @@ def build_fixed_dev_tile_kfolds(
 
     t_lat = np.asarray(tile_lat, dtype=np.float64)
     t_lon = np.asarray(tile_lon, dtype=np.float64)
-    dist_mat = geodesic_distance_km(t_lat, t_lon, t_lat, t_lon)
-
-    # Deterministic balanced assignment of tiles across 5 folds stratified by country
     rng = np.random.default_rng(seed)
     order = sorted(range(len(u_tiles)), key=lambda i: (tile_country[u_tiles[i]], u_tiles[i]))
-    # Shuffle within seeded permutation per country frequency so folds balance countries & size
     fold_of = np.empty(len(u_tiles), dtype=np.int64)
     offset = int(rng.integers(0, n_folds))
     for rank, ti in enumerate(order):
         fold_of[ti] = (rank + offset) % n_folds
+    return fold_of, tile_country, t_lat, t_lon
+
+
+def build_fixed_dev_tile_kfolds(
+    ds: dict[str, Any],
+    n_folds: int = 5,
+    buffer_km: float = 250.0,
+    early_stop_frac: float = 0.12,
+    min_early_stop_tiles: int = 3,
+    dev_end_yyyymmdd: int = 20241231,
+    india_coords_file: str | Path | None = DEFAULT_INDIA_COORDS_FILE,
+    label_cutoff_date: dt.date | None = dt.date(2024, 12, 31),
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """
+    Create fixed `n_folds` spatial CV folds strictly over clean non-IND, non-unseen-test dev tiles:
+      - Enforces 250 km buffer around `FIXED_UNSEEN_TEST_COUNTRIES` AND around India (`india_coords_file`).
+      - Uses real calendar date cutoff (`lead 0 <= 2024-12-31`, other leads masked per `(scene, lead)`).
+      - Asserts zero train/early/val overlap and strict `>= buffer_km` separation from `val_tiles` & India.
+    """
+    filt = _filter_eligible_tiles_with_india_buffer(
+        ds=ds,
+        buffer_km=buffer_km,
+        dev_end_yyyymmdd=dev_end_yyyymmdd,
+        india_coords_file=india_coords_file,
+        label_cutoff_date=label_cutoff_date,
+    )
+    eligible_scene = filt["eligible_scene"]
+    el_idx = filt["el_idx"]
+    u_tiles = filt["u_tiles"]
+
+    fold_of, tile_country, t_lat, t_lon = _assign_tiles_to_5_folds(ds, eligible_scene, u_tiles, n_folds=n_folds, seed=seed)
+    dist_mat = geodesic_distance_km(t_lat, t_lon, t_lat, t_lon)
 
     scene_tile = ds["tile_ids"]
     folds: list[dict[str, Any]] = []
@@ -237,7 +433,6 @@ def build_fixed_dev_tile_kfolds(
         pool_ti = non_val_ti[keep_non_val]
         buf_ti = non_val_ti[~keep_non_val]
 
-        # Deterministic early-stopping tiles taken strictly from pool_ti (never val_ti)
         if len(pool_ti) >= 3:
             n_early = max(min(min_early_stop_tiles, len(pool_ti) // 3), int(round(early_stop_frac * len(pool_ti))))
             n_early = max(1, min(len(pool_ti) - 2, min(6, n_early)))
@@ -254,7 +449,6 @@ def build_fixed_dev_tile_kfolds(
         train_names = [u_tiles[i] for i in train_ti]
         buf_names = [u_tiles[i] for i in buf_ti]
 
-        # Strict assertions
         assert not (set(val_names) & set(train_names)), "Train/val tile overlap!"
         assert not (set(val_names) & set(early_names)), "Early-stop/val tile overlap!"
         assert not (set(early_names) & set(train_names)), "Early-stop/train tile overlap!"
@@ -291,8 +485,207 @@ def build_fixed_dev_tile_kfolds(
         "n_eligible_tiles": int(len(u_tiles)),
         "n_eligible_scenes": int(len(el_idx)),
         "excluded_unseen_or_buffer_tiles": int(len(set(ds["tile_ids"].tolist())) - len(u_tiles)),
+        "india_buffer_removed": filt["india_buffer_removed"],
+        "min_eligible_to_india_km": filt["min_eligible_to_india_km"],
+        "filtering_counts": {
+            "n_unique_non_ind_tiles_loaded": len(set(ds["tile_ids"].tolist())),
+            "n_unseen_country_removed": len(filt["unseen_removed_tiles"]),
+            "n_near_india_removed": len(filt["india_buffer_removed"]),
+            "n_near_unseen_removed": len(filt["near_unseen_removed_tiles"]),
+            "n_post_cutoff_only_removed": len(filt["post_cutoff_removed_tiles"]),
+            "n_eligible_tiles": len(u_tiles),
+        },
+        "tile_inventory_rows": filt["tile_inventory_rows"],
         "folds": folds,
     }
+
+
+def build_nested_matched_scaling_kfolds(
+    ds: dict[str, Any],
+    n_folds: int = 5,
+    buffer_km: float = 250.0,
+    early_stop_frac: float = 0.12,
+    min_early_stop_tiles: int = 3,
+    dev_end_yyyymmdd: int = 20241231,
+    india_coords_file: str | Path | None = DEFAULT_INDIA_COORDS_FILE,
+    label_cutoff_date: dt.date | None = dt.date(2024, 12, 31),
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """
+    Build clean nested 3-scale training splits (`scale_85`, `scale_250`, `scale_all`) that all
+    evaluate on the EXACT SAME fixed 5-fold validation set drawn from the original pilot tiles
+    (after unseen-country, India 250 km buffer, and date-cutoff filtering).
+    """
+    filt = _filter_eligible_tiles_with_india_buffer(
+        ds=ds,
+        buffer_km=buffer_km,
+        dev_end_yyyymmdd=dev_end_yyyymmdd,
+        india_coords_file=india_coords_file,
+        label_cutoff_date=label_cutoff_date,
+    )
+    eligible_scene = filt["eligible_scene"]
+    u_tiles = filt["u_tiles"]
+    inv_by_tile = {r["tile_id"]: r for r in filt["tile_inventory_rows"] if r["status"] == "eligible_dev"}
+
+    pilot_tiles = sorted([t for t in u_tiles if inv_by_tile[t]["source_tier"] == "pilot"])
+    first20_tiles = sorted([t for t in u_tiles if inv_by_tile[t]["source_tier"] == "exp500_first20"])
+    if not pilot_tiles:
+        # Synthetic/unit-test fallback: treat all eligible tiles as base eval pool if no 'pilot' dir tag
+        pilot_tiles = list(u_tiles)
+
+    pool_85 = set(pilot_tiles)
+    pool_250 = set(pilot_tiles) | set(first20_tiles)
+    pool_all = set(u_tiles)
+    if not pool_250 - pool_85 and len(u_tiles) > len(pilot_tiles):
+        # Fallback if shards lack exp500_00..19 tag: pick deterministic prefix up to 250 total
+        extra = [t for t in u_tiles if t not in pool_85][: max(0, 250 - len(pool_85))]
+        pool_250 = pool_85 | set(extra)
+
+    assert pool_85 <= pool_250 <= pool_all, "Nested scaling pools must satisfy scale_85 <= scale_250 <= scale_all."
+
+    fold_of_85, _, p_lat, p_lon = _assign_tiles_to_5_folds(ds, eligible_scene, pilot_tiles, n_folds=n_folds, seed=seed)
+    t_lat_all, t_lon_all = [], []
+    for t in u_tiles:
+        first_i = int(np.where((ds["tile_ids"] == t) & eligible_scene)[0][0])
+        t_lat_all.append(float(ds["lat"][first_i]))
+        t_lon_all.append(float(ds["lon"][first_i]))
+    u_idx = {t: i for i, t in enumerate(u_tiles)}
+    dist_all = geodesic_distance_km(
+        np.asarray(t_lat_all, dtype=np.float64),
+        np.asarray(t_lon_all, dtype=np.float64),
+        np.asarray(t_lat_all, dtype=np.float64),
+        np.asarray(t_lon_all, dtype=np.float64),
+    )
+
+    scene_tile = ds["tile_ids"]
+    fixed_val_by_fold: dict[int, list[str]] = {}
+    fixed_early_by_fold: dict[int, list[str]] = {}
+    for f in range(n_folds):
+        val_ti_p = np.where(fold_of_85 == f)[0]
+        val_names = [pilot_tiles[i] for i in val_ti_p]
+        val_u_idx = np.array([u_idx[t] for t in val_names], dtype=np.int64)
+
+        cand_85 = [t for t in pilot_tiles if t not in set(val_names)]
+        cand_85_u = np.array([u_idx[t] for t in cand_85], dtype=np.int64)
+        min_d_85 = dist_all[cand_85_u][:, val_u_idx].min(axis=1)
+        pool_f_85 = [cand_85[k] for k, keep in enumerate(min_d_85 >= float(buffer_km)) if keep]
+
+        if len(pool_f_85) >= 3:
+            n_early = max(min(min_early_stop_tiles, len(pool_f_85) // 3), int(round(early_stop_frac * len(pool_f_85))))
+            n_early = max(1, min(len(pool_f_85) - 2, min(6, n_early)))
+            early_rng = np.random.default_rng(seed + 100 + f)
+            early_idx_loc = np.sort(early_rng.choice(len(pool_f_85), size=n_early, replace=False))
+            early_names = [pool_f_85[i] for i in early_idx_loc]
+        else:
+            early_names = []
+        fixed_val_by_fold[f] = sorted(val_names)
+        fixed_early_by_fold[f] = sorted(early_names)
+
+    scale_kfolds: dict[str, dict[str, Any]] = {}
+    for sname, spool in (("scale_85", pool_85), ("scale_250", pool_250), ("scale_all", pool_all)):
+        s_folds: list[dict[str, Any]] = []
+        for f in range(n_folds):
+            val_names = fixed_val_by_fold[f]
+            early_names = fixed_early_by_fold[f]
+            val_set, early_set = set(val_names), set(early_names)
+            val_u_idx = np.array([u_idx[t] for t in val_names], dtype=np.int64)
+
+            cand = sorted([t for t in spool if t not in val_set and t not in early_set])
+            if cand and len(val_u_idx) > 0:
+                cand_u_idx = np.array([u_idx[t] for t in cand], dtype=np.int64)
+                min_d = dist_all[cand_u_idx][:, val_u_idx].min(axis=1)
+                train_names = [cand[k] for k, keep in enumerate(min_d >= float(buffer_km)) if keep]
+                buf_names = [cand[k] for k, keep in enumerate(min_d >= float(buffer_km)) if not keep]
+            else:
+                train_names, buf_names = [], []
+
+            assert not (set(val_names) & set(train_names)), f"{sname} train/val overlap"
+            assert not (set(val_names) & set(early_names)), f"{sname} early/val overlap"
+            assert not (set(early_names) & set(train_names)), f"{sname} early/train overlap"
+
+            train_u_idx = np.array([u_idx[t] for t in train_names], dtype=np.int64)
+            early_u_idx = np.array([u_idx[t] for t in early_names], dtype=np.int64)
+            min_tr_d = float(dist_all[train_u_idx][:, val_u_idx].min()) if len(train_u_idx) else float("nan")
+            min_es_d = float(dist_all[early_u_idx][:, val_u_idx].min()) if len(early_u_idx) else float("nan")
+            if np.isfinite(min_tr_d):
+                assert min_tr_d >= float(buffer_km) - 1e-6, f"{sname} fold {f} train buffer violated: {min_tr_d}"
+            if np.isfinite(min_es_d):
+                assert min_es_d >= float(buffer_km) - 1e-6, f"{sname} fold {f} early buffer violated: {min_es_d}"
+
+            s_folds.append(
+                {
+                    "fold": int(f),
+                    "scale_name": sname,
+                    "train_idx": np.where(eligible_scene & np.isin(scene_tile, train_names))[0],
+                    "early_idx": np.where(eligible_scene & np.isin(scene_tile, early_names))[0],
+                    "val_idx": np.where(eligible_scene & np.isin(scene_tile, val_names))[0],
+                    "train_tiles": train_names,
+                    "early_tiles": early_names,
+                    "val_tiles": val_names,
+                    "buffer_tiles": buf_names,
+                    "min_train_to_val_km": round(min_tr_d, 2) if np.isfinite(min_tr_d) else None,
+                    "min_early_to_val_km": round(min_es_d, 2) if np.isfinite(min_es_d) else None,
+                }
+            )
+        scale_kfolds[sname] = {
+            "scale_name": sname,
+            "n_folds": int(n_folds),
+            "buffer_km": float(buffer_km),
+            "n_pool_tiles": len(spool),
+            "n_eval_tiles": len(pilot_tiles),
+            "n_eligible_tiles": len(u_tiles),
+            "india_buffer_removed": filt["india_buffer_removed"],
+            "min_eligible_to_india_km": filt["min_eligible_to_india_km"],
+            "folds": s_folds,
+        }
+
+    # Verify strict nesting of training tiles per fold across scale_85 <= scale_250 <= scale_all
+    for f in range(n_folds):
+        t85 = set(scale_kfolds["scale_85"]["folds"][f]["train_tiles"])
+        t250 = set(scale_kfolds["scale_250"]["folds"][f]["train_tiles"])
+        tall = set(scale_kfolds["scale_all"]["folds"][f]["train_tiles"])
+        assert t85 <= t250 <= tall, f"Fold {f} training sets are not strictly nested!"
+        assert scale_kfolds["scale_85"]["folds"][f]["val_tiles"] == scale_kfolds["scale_250"]["folds"][f]["val_tiles"] == scale_kfolds["scale_all"]["folds"][f]["val_tiles"]
+
+    return {
+        "scale_kfolds": scale_kfolds,
+        "fixed_eval_tiles": sorted(pilot_tiles),
+        "n_fixed_eval_tiles": len(pilot_tiles),
+        "pool_sizes": {"scale_85": len(pool_85), "scale_250": len(pool_250), "scale_all": len(pool_all)},
+        "india_buffer_removed": filt["india_buffer_removed"],
+        "min_eligible_to_india_km": filt["min_eligible_to_india_km"],
+        "filtering_counts": {
+            "n_unique_non_ind_tiles_loaded": len(set(ds["tile_ids"].tolist())),
+            "n_unseen_country_removed": len(filt["unseen_removed_tiles"]),
+            "n_near_india_removed": len(filt["india_buffer_removed"]),
+            "n_near_unseen_removed": len(filt["near_unseen_removed_tiles"]),
+            "n_post_cutoff_only_removed": len(filt["post_cutoff_removed_tiles"]),
+            "n_eligible_tiles": len(u_tiles),
+            "n_fixed_pilot_eval_tiles": len(pilot_tiles),
+            "n_scale_250_pool": len(pool_250),
+            "n_scale_all_pool": len(pool_all),
+        },
+        "tile_inventory_rows": filt["tile_inventory_rows"],
+        "label_rule": label_cutoff_rule_dict(label_cutoff_date) if label_cutoff_date is not None else {"cutoff_date": "none"},
+    }
+
+
+def solar_date_feature_names() -> list[str]:
+    """Feature names for the Solar + Date LightGBM baseline (zero coordinates or S2 bands)."""
+    names = ["sun_elev", "day_len", "day_len_trend", "noon_anom", "sin_doy1", "cos_doy1", "sin_doy2", "cos_doy2", "doy_norm", "year_norm"]
+    assert_no_crutch_features(names)
+    return names
+
+
+def extract_solar_date_scene_matrix(ds: dict[str, Any], idx: np.ndarray) -> np.ndarray:
+    """Return `(len(idx), 10)` float32 matrix of `[sun(4), season_basis(4), doy_norm, year_norm]` per scene."""
+    days_sub = ds["days"][idx]
+    sun_sub = np.asarray(ds["sun"][idx], dtype=np.float32)
+    sb = season_basis(days_sub, k_harmonics=2)
+    doy_norm = (_doy_from_yyyymmdd(days_sub) / 365.25).astype(np.float32)[:, None]
+    years = np.array([int(str(d)[:4]) for d in days_sub], dtype=np.float32)[:, None]
+    year_norm = ((years - 2019.0) / 6.0).astype(np.float32)
+    return np.concatenate([sun_sub, sb, doy_norm, year_norm], axis=1).astype(np.float32)
 
 
 def worldnet_lgbm_feature_names() -> list[str]:

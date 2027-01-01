@@ -16,6 +16,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import gc
+import json
 import os
 from pathlib import Path
 import time
@@ -34,22 +35,28 @@ from calibration.cqr import (
 from domain_adapt.coral import negative_transfer_guard, per_region_bias_audit
 from phase0.baselines import SeasonOnlyBaseline
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
-from phase0.splits import FIXED_UNSEEN_TEST_COUNTRIES, spatial_buffer_mask, temporal_split_mask
+from phase0.splits import FIXED_UNSEEN_TEST_COUNTRIES, label_cutoff_mask, spatial_buffer_mask, temporal_split_mask
 from worldnet.ablation_step2 import (
     STEP2_KEEP_REJECT_RULE,
     STEP2_VARIANTS,
     _run_one_fold_variant,
     _seed_input_checkpoints,
+    current_git_commit,
     paired_tile_bootstrap_mean6,
     predict_fold_cells,
 )
 from worldnet.architecture import GASES, HORIZONS_DAYS, SMALL_WIDTHS, from_scale, to_scale
 from worldnet.cv import (
+    DEFAULT_INDIA_COORDS_FILE,
     _even_place_rows,
     _extract_lgbm_cell_matrix,
+    build_nested_matched_scaling_kfolds,
+    extract_solar_date_scene_matrix,
+    load_india_metadata_coords,
+    solar_date_feature_names,
     worldnet_lgbm_feature_names,
 )
-from worldnet.dataset import compute_train_stats
+from worldnet.dataset import apply_dev_label_cutoff, build_batch, compute_train_stats
 
 STAGE3_CORAL_THRESHOLDS: dict[str, Any] = {
     "min_region_rows": 500,
@@ -1393,4 +1400,490 @@ def run_stage3_dev_suite(
         "within_vs_cross_place": within_cross_rows,
         "train_tile_scaling_curve": scale_curve_rows,
         "audit_exports": audit_exports,
+    }
+
+
+def _fit_solar_date_lgbm_cv(
+    ds: dict[str, Any],
+    kfolds: dict[str, Any],
+    max_train_rows: int = 300_000,
+    n_estimators: int = 250,
+    seed: int = 2026,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit regularized LightGBM using ONLY solar geometry values and date across `kfolds`."""
+    import lightgbm as lgb
+
+    oof_val_s: list[np.ndarray] = []
+    for f_info in kfolds["folds"]:
+        f = int(f_info["fold"])
+        tr_idx = np.asarray(f_info["train_idx"], dtype=np.int64)
+        va_idx = np.asarray(f_info["val_idx"], dtype=np.int64)
+
+        valid_tr = ds["C"][tr_idx] > 0
+        valid_va = ds["C"][va_idx] > 0
+        Y_tr_phys = np.moveaxis(ds["Y"][tr_idx], (1, 2), (-2, -1))[valid_tr]
+        Y_tr_scal = to_scale(Y_tr_phys.astype(np.float64), lib=np)
+        place_tr = np.broadcast_to(ds["place"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
+
+        # Replicate per-scene 10 solar+date features onto valid subcells (no coordinates, no S2 bands)
+        tr_scene_sd = extract_solar_date_scene_matrix(ds, tr_idx)
+        va_scene_sd = extract_solar_date_scene_matrix(ds, va_idx)
+        sc_pos_tr, _, _ = np.where(valid_tr)
+        sc_pos_va, _, _ = np.where(valid_va)
+        X_tr_sd = tr_scene_sd[sc_pos_tr]
+        X_va_sd = va_scene_sd[sc_pos_va]
+
+        pred_va_s = np.full((len(X_va_sd), 6, 3), np.nan, dtype=np.float32)
+        for g_idx in range(3):
+            for h_idx in range(6):
+                y_s = Y_tr_scal[:, h_idx, g_idx]
+                y_p = Y_tr_phys[:, h_idx, g_idx]
+                ok = np.where(np.isfinite(y_s) & np.isfinite(y_p))[0]
+                if len(ok) < 20:
+                    continue
+                pick = _even_place_rows(place_tr, ok, max_train_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
+                lo, hi = np.percentile(y_s[pick], (0.2, 99.8))
+                min_child = 300 if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
+                mdl = lgb.LGBMRegressor(
+                    n_estimators=n_estimators,
+                    learning_rate=0.05,
+                    num_leaves=31,
+                    min_child_samples=min_child,
+                    subsample=0.7,
+                    subsample_freq=1,
+                    colsample_bytree=0.8,
+                    reg_lambda=5.0,
+                    n_jobs=(1 if os.name == "nt" else 4),
+                    random_state=seed + 37 * f + 17 * g_idx + h_idx,
+                    verbose=-1,
+                )
+                mdl.fit(X_tr_sd[pick], np.clip(y_s[pick], lo, hi))
+                pred_va_s[:, h_idx, g_idx] = mdl.predict(X_va_sd).astype(np.float32)
+
+        del X_tr_sd, X_va_sd, Y_tr_phys, Y_tr_scal
+        gc.collect()
+        oof_val_s.append(pred_va_s)
+
+    sd_s = np.concatenate(oof_val_s, axis=0)
+    sd_p = from_scale(np.clip(sd_s, -12.0, 12.0)).astype(np.float32)
+    return sd_p, sd_s
+
+
+def _write_full_oof_predictions(
+    out_path: Path,
+    scale_name: str,
+    ds: dict[str, Any],
+    y_oof_phys: np.ndarray,
+    oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]],
+    oof_scene_idx: np.ndarray,
+    oof_cell_y: np.ndarray,
+    oof_cell_x: np.ndarray,
+    oof_fold: np.ndarray,
+    chunk_rows: int = 100_000,
+) -> dict[str, Any]:
+    """Write 100% of OOF predictions across ALL models to Parquet (chunked PyArrow) or `.csv.gz`."""
+    days_arr = np.asarray(ds["days"], dtype=np.int64)
+    c_arr = np.char.upper(np.asarray(ds["countries"], dtype=str))
+    t_ids = np.asarray(ds["tile_ids"], dtype=str)
+    model_names = list(oof_store.keys())
+    n_rows = len(y_oof_phys)
+
+    def _chunk_df(sl: slice) -> pd.DataFrame:
+        sc = oof_scene_idx[sl]
+        data: dict[str, Any] = {
+            "oof_row_idx": np.arange(sl.start, sl.stop, dtype=np.int64),
+            "scene_idx": sc,
+            "tile_id": t_ids[sc],
+            "country": c_arr[sc],
+            "cv_val_fold": oof_fold[sl],
+            "day": days_arr[sc],
+            "cell_y": oof_cell_y[sl],
+            "cell_x": oof_cell_x[sl],
+        }
+        for h_idx, h_days in enumerate(HORIZONS_DAYS):
+            for g_idx, g_name in enumerate(GASES):
+                data[f"y_true_{g_name}_l{int(h_days)}"] = y_oof_phys[sl, h_idx, g_idx].astype(np.float32)
+        for mname in model_names:
+            p_phys = oof_store[mname][0]
+            for h_idx, h_days in enumerate(HORIZONS_DAYS):
+                for g_idx, g_name in enumerate(GASES):
+                    data[f"pred_{mname}_{g_name}_l{int(h_days)}"] = p_phys[sl, h_idx, g_idx].astype(np.float32)
+        return pd.DataFrame(data)
+
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        pq_path = out_path / f"oof_predictions_{scale_name}.parquet"
+        writer = None
+        try:
+            for s0 in range(0, n_rows, chunk_rows):
+                s1 = min(n_rows, s0 + chunk_rows)
+                df_c = _chunk_df(slice(s0, s1))
+                tbl = pa.Table.from_pandas(df_c, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(pq_path, tbl.schema, compression="snappy")
+                writer.write_table(tbl)
+        finally:
+            if writer is not None:
+                writer.close()
+        return {
+            "path": str(pq_path),
+            "format": "parquet",
+            "n_rows": int(n_rows),
+            "size_mb": round(pq_path.stat().st_size / (1024 * 1024), 2),
+            "models": model_names,
+        }
+    except Exception:
+        gz_path = out_path / f"oof_predictions_{scale_name}.csv.gz"
+        for s0 in range(0, n_rows, chunk_rows):
+            s1 = min(n_rows, s0 + chunk_rows)
+            df_c = _chunk_df(slice(s0, s1))
+            df_c.to_csv(gz_path, index=False, mode=("w" if s0 == 0 else "a"), header=(s0 == 0), compression="gzip")
+        return {
+            "path": str(gz_path),
+            "format": "csv.gz",
+            "n_rows": int(n_rows),
+            "size_mb": round(gz_path.stat().st_size / (1024 * 1024), 2),
+            "models": model_names,
+        }
+
+
+def _current_peak_rss_gb() -> float:
+    try:
+        import resource
+        # Linux ru_maxrss is KB
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(float(rss_kb) / (1024.0 * 1024.0), 3)
+    except Exception:
+        try:
+            with open("/proc/self/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmHWM:"):
+                        return round(float(line.split()[1]) / (1024.0 * 1024.0), 3)
+        except Exception:
+            pass
+    return -1.0
+
+
+def run_matched_scaling_frozen_suite(
+    ds: dict[str, Any],
+    out_dir: str | Path,
+    india_coords_file: str | Path | None = DEFAULT_INDIA_COORDS_FILE,
+    cutoff_date: dt.date = dt.date(2024, 12, 31),
+    epochs: int = 30,
+    patience: int = 6,
+    max_lgbm_rows: int = 300_000,
+    lgbm_estimators: int = 250,
+    n_boot: int = 400,
+    seed: int = 2026,
+    cpu_only: bool = False,
+    dry_run: bool = False,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Leak-free matched-evaluation nested scaling suite (`scale_85`, `scale_250`, `scale_all`)
+    using ONLY the frozen models (`narrow_no_land`, `lightgbm_toscale_reg`, `0.5/0.5 mix`,
+    `season_only`, and `solar_date_lgbm`), saving full OOF predictions and verified checkpoints.
+    """
+    import lightgbm as lgb
+
+    t_suite0 = time.perf_counter()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    commit_hash = current_git_commit()
+
+    # 1. Fail loudly if India metadata coords missing/empty; save copy to out_dir
+    ind_df = load_india_metadata_coords(india_coords_file)
+    ind_df.to_csv(out_path / "india_tile_coords.csv", index=False)
+
+    # 2. Enforce real-calendar per-(scene, lead) cutoff & record masked counts
+    cutoff_audit = apply_dev_label_cutoff(ds, cutoff_date=cutoff_date, leads_days=HORIZONS_DAYS)
+    (out_path / "masked_label_counts.json").write_text(json.dumps(cutoff_audit, indent=2), encoding="utf-8")
+
+    # 3. Build nested 3-scale folds with fixed eval set & 250 km India + unseen buffers
+    nested = build_nested_matched_scaling_kfolds(
+        ds=ds,
+        n_folds=5,
+        buffer_km=250.0,
+        india_coords_file=india_coords_file,
+        label_cutoff_date=cutoff_date,
+        seed=seed,
+    )
+    pd.DataFrame(nested["tile_inventory_rows"]).to_csv(out_path / "tiles.csv", index=False)
+    pd.DataFrame(nested["india_buffer_removed"]).to_csv(out_path / "removed_india_buffer_tiles.csv", index=False)
+
+    step_counts = dict(nested["filtering_counts"])
+    if provenance:
+        step_counts["n_raw_npz_paths"] = provenance.get("n_raw_npz_paths")
+        step_counts["n_duplicate_paths_dropped"] = provenance.get("n_duplicate_paths_dropped")
+        step_counts["excluded_country_tile_counts_in_shards"] = provenance.get("excluded_country_tile_counts")
+    (out_path / "filtering_counts.json").write_text(json.dumps(step_counts, indent=2), encoding="utf-8")
+
+    # 4. Strict leak assertions across all 3 scales
+    forbidden_countries = {"IND"} | set(FIXED_UNSEEN_TEST_COUNTRIES)
+    m_rule_ok = label_cutoff_mask(ds["days"], leads_days=HORIZONS_DAYS, cutoff_date=cutoff_date)
+    for h_idx in range(len(HORIZONS_DAYS)):
+        bad_sc = ~m_rule_ok[:, h_idx]
+        if np.any(bad_sc) and np.isfinite(ds["Y"][bad_sc, h_idx]).any():
+            raise AssertionError(f"Label cutoff leak: finite targets remain after cutoff at lead_idx={h_idx}")
+
+    for sname, kf in nested["scale_kfolds"].items():
+        if float(kf["min_eligible_to_india_km"]) < 250.0 - 1e-6:
+            raise AssertionError(f"India buffer violated in {sname}: {kf['min_eligible_to_india_km']}")
+        for fi in kf["folds"]:
+            for split_k in ("train_idx", "early_idx", "val_idx"):
+                idx = np.asarray(fi[split_k], dtype=np.int64)
+                if len(idx) == 0:
+                    continue
+                ctry_s = {str(c).upper() for c in ds["countries"][idx]}
+                if ctry_s & forbidden_countries:
+                    raise AssertionError(f"Forbidden countries in {sname} fold {fi['fold']} {split_k}: {ctry_s & forbidden_countries}")
+            if fi["min_train_to_val_km"] is not None and fi["min_train_to_val_km"] < 250.0 - 1e-6:
+                raise AssertionError(f"Train-to-val < 250 km in {sname} fold {fi['fold']}")
+
+    if dry_run:
+        # Gate C: verify timing, peak RSS, and disk footprint without full GPU training
+        t_bench0 = time.perf_counter()
+        fi0 = nested["scale_kfolds"]["scale_85"]["folds"][0]
+        tr0 = np.asarray(fi0["train_idx"], dtype=np.int64)
+        valid0 = ds["C"][tr0] > 0
+        sub0 = tr0[: min(16, len(tr0))]
+        st0 = compute_train_stats(ds, tr0, "cpu", label_cutoff_date=cutoff_date)
+        _, _ = build_batch(ds, sub0, st0, "cpu", train=False, label_cutoff_date=cutoff_date)
+        X_bm = extract_solar_date_scene_matrix(ds, tr0)
+        sc0, _, _ = np.where(valid0)
+        y_bm = np.moveaxis(ds["Y"][tr0], (1, 2), (-2, -1))[valid0][:, 0, 0]
+        ok_bm = np.where(np.isfinite(y_bm))[0][: min(10_000, len(sc0))]
+        if len(ok_bm) >= 20:
+            lgb.LGBMRegressor(n_estimators=20, n_jobs=1, verbose=-1).fit(X_bm[sc0[ok_bm]], y_bm[ok_bm])
+        bench_s = round(time.perf_counter() - t_bench0, 3)
+
+        import shutil as _shutil
+        disk_free_gb = round(_shutil.disk_usage(out_path).free / (1024**3), 2)
+        n_eval_cells_approx = int((ds["C"][np.concatenate([np.asarray(f["val_idx"]) for f in nested["scale_kfolds"]["scale_85"]["folds"]])] > 0).sum())
+        est_oof_mb_total = round(3 * n_eval_cells_approx * 114 * 4 * 0.45 / (1024**2), 1)
+        n_scenes_sum = sum(
+            sum(len(fi["train_idx"]) for fi in nested["scale_kfolds"][s]["folds"])
+            for s in ("scale_85", "scale_250", "scale_all")
+        )
+        # Observed 2xT4 rate from scaled300: 1716s for ~61,400 train scene-folds (narrow_no_land) + ~350s LGBM per scale
+        est_gpu_wall_h = round((n_scenes_sum / 61400.0) * (1716.0 / 3600.0) + 0.35, 2)
+        dry_report = {
+            "mode": "gate_c_cpu_dry_run",
+            "status": "PASS",
+            "commit_hash": commit_hash,
+            "all_leak_assertions_passed": True,
+            "india_coords_count": len(ind_df),
+            "filtering_counts": step_counts,
+            "india_buffer_removed": nested["india_buffer_removed"],
+            "min_eligible_to_india_km": nested["min_eligible_to_india_km"],
+            "masked_label_counts": cutoff_audit,
+            "bench_step_s": bench_s,
+            "peak_rss_gb": _current_peak_rss_gb(),
+            "disk_free_gb": disk_free_gb,
+            "est_oof_parquet_mb_3scales": est_oof_mb_total,
+            "est_2xT4_wall_hours": est_gpu_wall_h,
+            "fits_kaggle_limits": bool(est_gpu_wall_h < 10.0 and est_oof_mb_total < 15000.0 and disk_free_gb > 5.0),
+        }
+        (out_path / "dry_run_gate_c.json").write_text(json.dumps(dry_report, indent=2), encoding="utf-8")
+        print(f"[Gate C Dry Run] PASS | eligible={step_counts['n_eligible_tiles']} | ind_removed={len(nested['india_buffer_removed'])} | min_ind_km={nested['min_eligible_to_india_km']} | est_wall_h={est_gpu_wall_h}h | est_oof_mb={est_oof_mb_total}MB", flush=True)
+        return dry_report
+
+    # 5. Full frozen matched-scaling execution across scale_85, scale_250, scale_all
+    n_gpus = 0 if (cpu_only or not torch.cuda.is_available()) else torch.cuda.device_count()
+    nnl_var = dict(build_stage3_variants(coral_weight=0.0)[3])
+    assert nnl_var["name"] == "narrow_no_land"
+
+    all_summary_rows: list[dict[str, Any]] = []
+    all_per_lead_rows: list[dict[str, Any]] = []
+    all_loss_rows: list[dict[str, Any]] = []
+    oof_exports: dict[str, Any] = {}
+    total_device_s = 0.0
+    ordered_models = ("season_only", "solar_date_lgbm", "lightgbm_toscale_reg", "narrow_no_land", "mix_narrow_no_land")
+
+    for sname in ("scale_85", "scale_250", "scale_all"):
+        kf = nested["scale_kfolds"][sname]
+        ckpt_dir = out_path / f"checkpoints_{sname}"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[Matched Scaling] Running {sname} (pool={kf['n_pool_tiles']} tiles, eval={kf['n_eval_tiles']} fixed pilot tiles)...", flush=True)
+
+        # Save per-scale tile assignments
+        t_role_rows: list[dict[str, Any]] = []
+        for fi in kf["folds"]:
+            f_num = int(fi["fold"])
+            for role, key in (("val", "val_tiles"), ("early_stop", "early_tiles"), ("train", "train_tiles"), ("buffer_250km", "buffer_tiles")):
+                for tname in fi[key]:
+                    t_role_rows.append({"scale": sname, "fold": f_num, "role": role, "tile_id": tname})
+        pd.DataFrame(t_role_rows).to_csv(out_path / f"tiles_{sname}.csv", index=False)
+
+        # Extract OOF ground truth for this scale (identical across all 3 scales)
+        y_p_l, y_s_l, tile_l, sc_l, cy_l, cx_l, fold_l, fold_slices = [], [], [], [], [], [], [], []
+        off = 0
+        for fi in kf["folds"]:
+            f_num = int(fi["fold"])
+            va_idx = np.asarray(fi["val_idx"], dtype=np.int64)
+            valid_va = ds["C"][va_idx] > 0
+            sc_loc, cy_loc, cx_loc = np.where(valid_va)
+            yp = np.moveaxis(ds["Y"][va_idx], (1, 2), (-2, -1))[valid_va]
+            ys = to_scale(yp.astype(np.float64), lib=np).astype(np.float32)
+            t_va = np.broadcast_to(ds["tile_ids"][va_idx][:, None, None], valid_va.shape)[valid_va]
+            y_p_l.append(yp)
+            y_s_l.append(ys)
+            tile_l.append(t_va)
+            sc_l.append(va_idx[sc_loc].astype(np.int32))
+            cy_l.append(cy_loc.astype(np.uint8))
+            cx_l.append(cx_loc.astype(np.uint8))
+            fold_l.append(np.full(len(yp), f_num, dtype=np.int8))
+            fold_slices.append((f_num, slice(off, off + len(yp))))
+            off += len(yp)
+        y_oof_phys = np.concatenate(y_p_l, axis=0)
+        y_oof_scal = np.concatenate(y_s_l, axis=0)
+        tiles_oof = np.concatenate(tile_l, axis=0)
+        oof_sc = np.concatenate(sc_l, axis=0)
+        oof_cy = np.concatenate(cy_l, axis=0)
+        oof_cx = np.concatenate(cx_l, axis=0)
+        oof_f = np.concatenate(fold_l, axis=0)
+        del y_p_l, y_s_l, tile_l, sc_l, cy_l, cx_l, fold_l
+
+        # Train/resume narrow_no_land with strict checkpoint signature verification
+        t_wn0 = time.perf_counter()
+        fold_out: dict[int, dict[str, Any]] = {}
+        if n_gpus >= 2:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                futs = {
+                    ex.submit(
+                        _run_one_fold_variant,
+                        ds, fi, nnl_var, epochs, patience, ckpt_dir, f"cuda:{i % 2}", seed,
+                        sname, nested["label_rule"], commit_hash, cutoff_date,
+                    ): int(fi["fold"])
+                    for i, fi in enumerate(kf["folds"])
+                }
+                for fut in futs:
+                    fold_out[futs[fut]] = fut.result()
+        else:
+            dev_str = "cuda:0" if n_gpus == 1 else "cpu"
+            for fi in kf["folds"]:
+                fold_out[int(fi["fold"])] = _run_one_fold_variant(
+                    ds, fi, nnl_var, epochs, patience, ckpt_dir, dev_str, seed,
+                    scale_name=sname, label_rule=nested["label_rule"], commit_hash=commit_hash, label_cutoff_date=cutoff_date,
+                )
+
+        for fi in kf["folds"]:
+            f_num = int(fi["fold"])
+            fo = fold_out[f_num]
+            for h_row in fo.get("history", ()):
+                all_loss_rows.append({
+                    "scale": sname,
+                    "model": "narrow_no_land",
+                    "fold": f_num,
+                    "epoch": int(h_row["epoch"]),
+                    "train_loss": round(float(h_row.get("train_loss", float("nan"))), 6),
+                    "early_stop_norm_mse": round(float(h_row.get("early_stop_norm_mse", float("nan"))), 6),
+                    "best_epoch": int(fo.get("best_epoch", 0)),
+                })
+
+        wn_p = np.concatenate([fold_out[int(fi["fold"])]["pred_phys_cells"] for fi in kf["folds"]], axis=0)
+        wn_s = np.concatenate([fold_out[int(fi["fold"])]["pred_scal_cells"] for fi in kf["folds"]], axis=0)
+        wn_dev_s = sum(float(fold_out[int(fi["fold"])]["elapsed_s"]) for fi in kf["folds"])
+        wn_ep = round(float(np.mean([fold_out[int(fi["fold"])]["best_epoch"] for fi in kf["folds"]])), 1)
+        total_device_s += wn_dev_s
+        del fold_out
+        gc.collect()
+
+        # Fit LightGBM, SeasonOnly, and Solar+Date LightGBM on the exact same fold train/val sets
+        t_lgb0 = time.perf_counter()
+        lgb_res = _fit_lgbm_and_season_with_early(ds, kf, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
+        t_lgb_wall = round(time.perf_counter() - t_lgb0, 2)
+
+        t_sd0 = time.perf_counter()
+        sd_p, sd_s = _fit_solar_date_lgbm_cv(ds, kf, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
+        t_sd_wall = round(time.perf_counter() - t_sd0, 2)
+
+        mix_p, mix_s = _mix_predictions(wn_s, lgb_res["lgb_scal"], wn_weight=0.5)
+
+        oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {
+            "season_only": (lgb_res["sea_phys"], lgb_res["sea_scal"], {"wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
+            "solar_date_lgbm": (sd_p, sd_s, {"wall_s": t_sd_wall, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
+            "lightgbm_toscale_reg": (lgb_res["lgb_phys"], lgb_res["lgb_scal"], {"wall_s": t_lgb_wall, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
+            "narrow_no_land": (wn_p, wn_s, {"wall_s": round(time.perf_counter() - t_wn0, 2), "device_gpu_s": round(wn_dev_s, 2), "mean_best_epoch": wn_ep}),
+            "mix_narrow_no_land": (mix_p, mix_s, {"wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
+        }
+
+        # Score summary & per-lead against season_only & solar_date_lgbm
+        sea_p_ref, sea_s_ref = oof_store["season_only"][0], oof_store["season_only"][1]
+        sd_p_ref = oof_store["solar_date_lgbm"][0]
+        for mname in ordered_models:
+            mp, ms, meta = oof_store[mname]
+            row: dict[str, Any] = {
+                "scale": sname,
+                "n_pool_tiles": int(kf["n_pool_tiles"]),
+                "n_eval_tiles": int(kf["n_eval_tiles"]),
+                "model": mname,
+                "wall_s": meta["wall_s"],
+                "device_gpu_s": meta["device_gpu_s"],
+                "mean_best_epoch": meta["mean_best_epoch"],
+            }
+            for g_idx, g_name in enumerate(GASES):
+                m6_p = paired_tile_bootstrap_mean6(y_oof_phys[:, :, g_idx], mp[:, :, g_idx], sea_p_ref[:, :, g_idx], tiles_oof, n_boot=n_boot, seed=seed + g_idx)
+                m6_sd = paired_tile_bootstrap_mean6(y_oof_phys[:, :, g_idx], mp[:, :, g_idx], sd_p_ref[:, :, g_idx], tiles_oof, n_boot=n_boot, seed=300 + g_idx)
+                m6_s = paired_tile_bootstrap_mean6(y_oof_scal[:, :, g_idx], ms[:, :, g_idx], sea_s_ref[:, :, g_idx], tiles_oof, n_boot=n_boot, seed=100 + g_idx)
+                row[f"{g_name}_mean6_R2_phys"] = round(m6_p["mean_r2"], 4)
+                row[f"{g_name}_delta_vs_season_phys"] = round(m6_p["delta_mean_r2"], 4)
+                row[f"{g_name}_delta_vs_solardate_phys"] = round(m6_sd["delta_mean_r2"], 4)
+                row[f"{g_name}_ci_lo_phys"] = round(m6_p["delta_lo"], 4)
+                row[f"{g_name}_ci_hi_phys"] = round(m6_p["delta_hi"], 4)
+                row[f"{g_name}_mean6_R2_toscale"] = round(m6_s["mean_r2"], 4)
+
+                for h_idx, h_days in enumerate(HORIZONS_DAYS):
+                    all_per_lead_rows.append({
+                        "scale": sname,
+                        "model": mname,
+                        "gas": g_name,
+                        "lead_days": int(h_days),
+                        "R2_phys": round(r2_score(y_oof_phys[:, h_idx, g_idx], mp[:, h_idx, g_idx]), 4),
+                        "R2_toscale": round(r2_score(y_oof_scal[:, h_idx, g_idx], ms[:, h_idx, g_idx]), 4),
+                    })
+            all_summary_rows.append(row)
+
+        # Save 100% full OOF predictions for every model at this scale
+        oof_exports[sname] = _write_full_oof_predictions(
+            out_path=out_path,
+            scale_name=sname,
+            ds=ds,
+            y_oof_phys=y_oof_phys,
+            oof_store=oof_store,
+            oof_scene_idx=oof_sc,
+            oof_cell_y=oof_cy,
+            oof_cell_x=oof_cx,
+            oof_fold=oof_f,
+        )
+
+        # Flush incremental CSVs immediately after each scale
+        pd.DataFrame(all_summary_rows).to_csv(out_path / "scaling_summary.csv", index=False)
+        pd.DataFrame(all_per_lead_rows).to_csv(out_path / "scaling_per_lead.csv", index=False)
+        pd.DataFrame(all_loss_rows).to_csv(out_path / "scaling_loss_curves.csv", index=False)
+
+        del oof_store, y_oof_phys, y_oof_scal, tiles_oof, oof_sc, oof_cy, oof_cx, oof_f, lgb_res, sd_p, sd_s, wn_p, wn_s, mix_p, mix_s
+        gc.collect()
+
+    return {
+        "mode": "matched_scaling_frozen_500p",
+        "commit_hash": commit_hash,
+        "frozen_models": list(ordered_models),
+        "label_cutoff_rule": nested["label_rule"],
+        "india_coords_count": len(ind_df),
+        "min_eligible_to_india_km": nested["min_eligible_to_india_km"],
+        "india_buffer_removed": nested["india_buffer_removed"],
+        "filtering_counts": step_counts,
+        "masked_label_counts": cutoff_audit,
+        "pool_sizes": nested["pool_sizes"],
+        "n_fixed_eval_tiles": nested["n_fixed_eval_tiles"],
+        "actual_device_gpu_hours": round(total_device_s / 3600.0, 4),
+        "total_wall_s": round(time.perf_counter() - t_suite0, 2),
+        "peak_rss_gb": _current_peak_rss_gb(),
+        "oof_exports": oof_exports,
+        "summary_table": all_summary_rows,
+        "per_lead_table": all_per_lead_rows,
+        "training_loss_curves": all_loss_rows,
     }

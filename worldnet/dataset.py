@@ -11,8 +11,10 @@ Strictly preserves:
 """
 from __future__ import annotations
 
+import datetime as dt
 import glob
 import os
+import re
 from typing import Any, Sequence
 import numpy as np
 import torch
@@ -24,6 +26,8 @@ from phase0.splits import (
     FIXED_UNSEEN_TEST_COUNTRIES,
     FIXED_VAL_COUNTRIES,
     build_split_assignments,
+    label_cutoff_mask,
+    label_cutoff_rule_dict,
     validate_strict_locked_splits,
 )
 from worldnet.architecture import (
@@ -151,6 +155,66 @@ def causal_history(
     return med, sd, n_past
 
 
+def _classify_source_tier(path: str) -> str:
+    low = path.replace("\\", "/").lower()
+    m = re.search(r"exp500[-_](\d{2})", low)
+    if m:
+        return "exp500_first20" if int(m.group(1)) < 20 else "exp500_last20"
+    if "pilot" in low:
+        return "pilot"
+    return "other"
+
+
+def apply_dev_label_cutoff(
+    ds: dict[str, Any],
+    cutoff_date: dt.date = dt.date(2024, 12, 31),
+    leads_days: Sequence[int] = HORIZONS_DAYS,
+) -> dict[str, Any]:
+    """
+    Mask `ds["Y"]` in-place per `(scene, lead)` using real calendar dates:
+      - lead 0:      image_date <= cutoff_date
+      - other leads: image_date + timedelta(days=lead + 2) <= cutoff_date
+    Returns exact masked scene & valid-cell counts per lead and gas.
+    """
+    valid_mask = label_cutoff_mask(ds["days"], leads_days=leads_days, cutoff_date=cutoff_date)
+    clear = ds["C"] > 0
+    per_lead_rows: list[dict[str, Any]] = []
+    total_masked_cells = 0
+
+    for h_idx, h_days in enumerate(leads_days):
+        keep_sc = valid_mask[:, h_idx]
+        drop_sc = ~keep_sc
+        n_scenes_masked = int(drop_sc.sum())
+        row: dict[str, Any] = {
+            "lead_days": int(h_days),
+            "n_scenes_total": int(len(ds["days"])),
+            "n_scenes_kept": int(keep_sc.sum()),
+            "n_scenes_masked": n_scenes_masked,
+        }
+        for g_idx, g_name in enumerate(GASES):
+            if n_scenes_masked > 0:
+                y_drop = ds["Y"][drop_sc, h_idx, g_idx]
+                c_drop = clear[drop_sc]
+                n_masked_cells = int((c_drop & np.isfinite(y_drop)).sum())
+            else:
+                n_masked_cells = 0
+            row[f"n_cells_masked_{g_name}"] = n_masked_cells
+            total_masked_cells += n_masked_cells
+
+        if n_scenes_masked > 0:
+            ds["Y"][drop_sc, h_idx, :, :, :] = np.nan
+        per_lead_rows.append(row)
+
+    rule = label_cutoff_rule_dict(cutoff_date)
+    ds["label_cutoff_mask"] = valid_mask
+    ds["label_cutoff_rule"] = rule
+    return {
+        "rule": rule,
+        "per_lead": per_lead_rows,
+        "total_masked_cell_gas_entries": int(total_masked_cells),
+    }
+
+
 def _around_5x5(a: np.ndarray, r: int = 2) -> np.ndarray:
     """Mean of the (2r+1)^2 spatial cells around each cell (5x5 = 27.5 km neighborhood)."""
     p = lambda q: np.cumsum(np.cumsum(np.pad(q, ((0, 0), (0, 0), (r + 1, r), (r + 1, r))), -1), -2)
@@ -188,6 +252,7 @@ def load_worldnet_dataset_from_tiles(
     Hm_all, Hs_all, F_all, fine_ok_all, sun_all = [], [], [], [], []
     lgbm_blocks = []
     place_ids, countries, kinds, tile_names, lat_list, lon_list, day_list, tier_list = [], [], [], [], [], [], [], []
+    source_tier_list = []
     tile_meta = []
 
     p_idx = 0
@@ -196,6 +261,7 @@ def load_worldnet_dataset_from_tiles(
         ctry = str(z["country"]).upper()
         if ctry in excl or (incl is not None and ctry not in incl):
             continue
+        src_tier = _classify_source_tier(fp)
         kind_v = str(z["kind"]) if "kind" in z else ""
         days = np.asarray(z["day"], dtype=np.int64)
         tiers = np.asarray(z["curve_tier"], dtype=np.int16) if "curve_tier" in z else np.full(len(days), 60, np.int16)
@@ -260,7 +326,8 @@ def load_worldnet_dataset_from_tiles(
         lon_list.append(np.full(T_t, lon_v, dtype=np.float64))
         day_list.append(days_t)
         tier_list.append(tiers_t)
-        tile_meta.append({"place": p_idx, "tile": tname, "country": ctry, "kind": kind_v, "lat": lat_v, "lon": lon_v, "n_dates": T_t})
+        source_tier_list.append(np.full(T_t, src_tier, dtype="<U16"))
+        tile_meta.append({"place": p_idx, "tile": tname, "country": ctry, "kind": kind_v, "source_tier": src_tier, "lat": lat_v, "lon": lon_v, "n_dates": T_t})
         p_idx += 1
 
     if not X80_all:
@@ -290,13 +357,14 @@ def load_worldnet_dataset_from_tiles(
         "lon": _cat_clear(lon_list),
         "days": _cat_clear(day_list),
         "curve_tier": _cat_clear(tier_list),
+        "source_tiers": _cat_clear(source_tier_list),
         "tile_meta": tile_meta,
     }
     F_all.clear()
     return out
 
 
-def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor], dev: torch.device | str, train: bool, rng: np.random.Generator | None = None, hide_past: np.ndarray | None = None) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor], dev: torch.device | str, train: bool, rng: np.random.Generator | None = None, hide_past: np.ndarray | None = None, label_cutoff_date: dt.date | None = dt.date(2024, 12, 31)) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Convert image indices `idx` into normalized GPU tensors matching `WorldNet`."""
     X_u16 = ds["X"][idx].astype(np.float32)
     X_t = torch.from_numpy(X_u16).to(dev, non_blocking=True)
@@ -344,7 +412,14 @@ def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor]
         "fok": fok,
         "wt": clear.clamp(0.1, 1.0) * has,
     }
-    Y_t = to_scale(torch.from_numpy(ds["Y"][idx]).to(dev, non_blocking=True), lib=torch)
+    Y_np = ds["Y"][idx].astype(np.float32, copy=True)
+    if label_cutoff_date is not None:
+        m_cut = label_cutoff_mask(ds["days"][idx], leads_days=HORIZONS_DAYS, cutoff_date=label_cutoff_date)
+        for h_idx in range(Y_np.shape[1]):
+            drop_h = ~m_cut[:, h_idx]
+            if np.any(drop_h):
+                Y_np[drop_h, h_idx, :, :, :] = np.nan
+    Y_t = to_scale(torch.from_numpy(Y_np).to(dev, non_blocking=True), lib=torch)
 
     if train and rng is not None:
         rot_k = int(rng.integers(4))
@@ -361,7 +436,7 @@ def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor]
     return b, Y_t
 
 
-def compute_train_stats(ds: dict[str, Any], tr_idx: np.ndarray, dev: torch.device | str) -> dict[str, torch.Tensor]:
+def compute_train_stats(ds: dict[str, Any], tr_idx: np.ndarray, dev: torch.device | str, label_cutoff_date: dt.date | None = dt.date(2024, 12, 31)) -> dict[str, torch.Tensor]:
     """Fit input/output standardization statistics strictly on training rows (`tr_idx`)."""
     rng = np.random.default_rng(0)
     pick = np.sort(rng.choice(tr_idx, min(800, len(tr_idx)), replace=False))
@@ -377,7 +452,14 @@ def compute_train_stats(ds: dict[str, Any], tr_idx: np.ndarray, dev: torch.devic
     sm, ss = band(S)
     hm, hs = band(Hs)
 
-    Y = to_scale(ds["Y"][pick].astype(np.float32), lib=np)
+    Y_raw = ds["Y"][pick].astype(np.float32, copy=True)
+    if label_cutoff_date is not None:
+        m_cut = label_cutoff_mask(ds["days"][pick], leads_days=HORIZONS_DAYS, cutoff_date=label_cutoff_date)
+        for h_idx in range(Y_raw.shape[1]):
+            drop_h = ~m_cut[:, h_idx]
+            if np.any(drop_h):
+                Y_raw[drop_h, h_idx, :, :, :] = np.nan
+    Y = to_scale(Y_raw, lib=np)
     lo = np.nan_to_num(np.nanpercentile(Y, 0.2, axis=(0, 3, 4)), nan=-12.0)[None, :, :, None, None]
     hi = np.nan_to_num(np.nanpercentile(Y, 99.8, axis=(0, 3, 4)), nan=12.0)[None, :, :, None, None]
     Yc = np.clip(Y, lo, hi)

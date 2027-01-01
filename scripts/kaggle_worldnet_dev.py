@@ -21,13 +21,14 @@ import pandas as pd
 
 from worldnet.ablation_step2 import STEP2_VARIANTS, run_step2_ablations
 from worldnet.cv import (
+    DEFAULT_INDIA_COORDS_FILE,
     audit_missing_labels_by_gas_and_lead,
     audit_tile_inventory_and_provenance,
     build_fixed_dev_tile_kfolds,
     fit_eval_lightgbm_cv,
 )
 from worldnet.dataset import load_worldnet_dataset_from_tiles
-from worldnet.stage3_eval import run_stage3_dev_suite
+from worldnet.stage3_eval import run_matched_scaling_frozen_suite, run_stage3_dev_suite
 from worldnet.train_dev import evaluate_worldnet_dev_only
 
 
@@ -62,6 +63,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--step2-gpu", action="store_true", help="Run Step 2 WorldNet Small 5-fold GPU ablations with checkpoints.")
     p.add_argument("--stage3-gpu", action="store_true", help="Run Stage 3 (combined winner, Mix, CORAL, Split CQR, probes & curve).")
     p.add_argument("--scaled-gpu", action="store_true", help="Run lean 300-place scaled GPU evaluation (narrow_no_land + small_no_land + Mix + SplitCQR).")
+    p.add_argument("--matched-scaling-gpu", action="store_true", help="Run clean nested 85/250/all scaling with fixed eval set, India 250 km buffer, calendar cutoff, Solar+Date LGBM, and full OOF exports.")
+    p.add_argument("--dry-run-audit", action="store_true", help="Run Gate C CPU dry run on real inputs checking leaks, RAM, disk, and runtime.")
+    p.add_argument("--india-coords-file", default=str(DEFAULT_INDIA_COORDS_FILE), help="Metadata-only CSV with India tile lat/lon for 250 km buffer exclusion.")
     p.add_argument("--coral-weight", type=float, default=0.5, help="Deep CORAL weight for `narrow_no_land_coral` vs 0.0.")
     p.add_argument("--max-cqr-rows", type=int, default=120_000)
     p.add_argument("--cqr-epochs", type=int, default=25)
@@ -182,6 +186,31 @@ def main(argv: list[str] | None = None) -> int:
         pd.DataFrame(step2_res["summary_table"]).to_csv(out_dir / "step2_gpu_ablations.csv", index=False)
         pd.DataFrame(step2_res["per_lead_table"]).to_csv(out_dir / "step2_gpu_per_lead.csv", index=False)
         print(f"[Step 2 GPU] Passed: {step2_res['passed_settings']} | Recommended: {step2_res['recommended_setup']}")
+        return 0
+
+    if args.matched_scaling_gpu or args.dry_run_audit:
+        res_ms = run_matched_scaling_frozen_suite(
+            ds=ds,
+            out_dir=out_dir,
+            india_coords_file=args.india_coords_file,
+            epochs=args.step2_epochs,
+            patience=args.step2_patience,
+            max_lgbm_rows=args.max_lgbm_rows,
+            lgbm_estimators=args.lgbm_estimators,
+            n_boot=args.n_boot,
+            seed=2026,
+            cpu_only=args.cpu_only,
+            dry_run=bool(args.dry_run_audit and not args.matched_scaling_gpu),
+            provenance=provenance,
+        )
+        if res_ms.get("mode") == "gate_c_cpu_dry_run":
+            return 0
+        (out_dir / "matched_scaling_results.json").write_text(json.dumps(res_ms, indent=2), encoding="utf-8")
+        print(
+            f"[MATCHED_SCALING] eval_tiles={res_ms['n_fixed_eval_tiles']} | pools={res_ms['pool_sizes']} | "
+            f"GPU-h={res_ms['actual_device_gpu_hours']} | min_ind_km={res_ms['min_eligible_to_india_km']} | "
+            f"masked_cells={res_ms['masked_label_counts']['total_masked_cell_gas_entries']}"
+        )
         return 0
 
     if args.stage3_gpu or args.scaled_gpu:
