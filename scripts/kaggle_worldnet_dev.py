@@ -211,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         pd.DataFrame(s3["shortcut_probes"]).to_csv(out_dir / f"{prefix}_shortcut_probes.csv", index=False)
         pd.DataFrame(s3["within_vs_cross_place"]).to_csv(out_dir / f"{prefix}_within_vs_cross.csv", index=False)
         pd.DataFrame(s3["train_tile_scaling_curve"]).to_csv(out_dir / f"{prefix}_scale_curve.csv", index=False)
+        if s3.get("training_loss_curves"):
+            pd.DataFrame(s3["training_loss_curves"]).to_csv(out_dir / f"{prefix}_loss_curves.csv", index=False)
         print(
             f"[{prefix.upper()}] tiles={s3['n_eligible_tiles']} | GPU-h={s3['actual_device_gpu_hours']} | "
             f"adopt_coral={s3['coral_evaluation']['overall_adopt_coral']} | "

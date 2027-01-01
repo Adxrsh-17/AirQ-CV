@@ -266,27 +266,34 @@ def load_worldnet_dataset_from_tiles(
     if not X80_all:
         raise ValueError("No valid tiles loaded.")
 
-    return {
-        "X": np.concatenate(X80_all, axis=0),
-        "S": np.concatenate(S20_all, axis=0),
-        "C": np.concatenate(C20_all, axis=0),
-        "Y": np.concatenate(Y_all, axis=0),
-        "Hm": np.concatenate(Hm_all, axis=0),
-        "Hs": np.concatenate(Hs_all, axis=0),
+    def _cat_clear(lst: list[np.ndarray]) -> np.ndarray:
+        arr = np.concatenate(lst, axis=0)
+        lst.clear()
+        return arr
+
+    out: dict[str, Any] = {
+        "X": _cat_clear(X80_all),
+        "S": _cat_clear(S20_all),
+        "C": _cat_clear(C20_all),
+        "Y": _cat_clear(Y_all),
+        "Hm": _cat_clear(Hm_all),
+        "Hs": _cat_clear(Hs_all),
         "F": np.stack(F_all, axis=0),  # (n_places, 36, 20, 20)
-        "fine_ok": np.concatenate(fine_ok_all, axis=0),
-        "sun": np.concatenate(sun_all, axis=0),
-        "lgbm_X": np.concatenate(lgbm_blocks, axis=0),
-        "place": np.concatenate(place_ids, axis=0),
-        "countries": np.concatenate(countries, axis=0),
-        "kinds": np.concatenate(kinds, axis=0),
-        "tile_ids": np.concatenate(tile_names, axis=0),
-        "lat": np.concatenate(lat_list, axis=0),
-        "lon": np.concatenate(lon_list, axis=0),
-        "days": np.concatenate(day_list, axis=0),
-        "curve_tier": np.concatenate(tier_list, axis=0),
+        "fine_ok": _cat_clear(fine_ok_all),
+        "sun": _cat_clear(sun_all),
+        "lgbm_X": _cat_clear(lgbm_blocks),
+        "place": _cat_clear(place_ids),
+        "countries": _cat_clear(countries),
+        "kinds": _cat_clear(kinds),
+        "tile_ids": _cat_clear(tile_names),
+        "lat": _cat_clear(lat_list),
+        "lon": _cat_clear(lon_list),
+        "days": _cat_clear(day_list),
+        "curve_tier": _cat_clear(tier_list),
         "tile_meta": tile_meta,
     }
+    F_all.clear()
+    return out
 
 
 def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor], dev: torch.device | str, train: bool, rng: np.random.Generator | None = None, hide_past: np.ndarray | None = None) -> tuple[dict[str, torch.Tensor], torch.Tensor]:

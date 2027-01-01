@@ -14,6 +14,7 @@ Stage 3 (Dev Validation Only, 85 tiles, 5-fold >= 250 km spatial CV):
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import os
 from pathlib import Path
 import time
@@ -113,6 +114,64 @@ def _mix_predictions(
     return phys, scal
 
 
+def _extract_lgbm_selected_rows(
+    ds: dict[str, Any],
+    scene_idx: np.ndarray,
+    picked_valid_idx: np.ndarray | None = None,
+    chunk_scenes: int = 512,
+) -> np.ndarray:
+    """
+    Extract `(len(picked_valid_idx), 112)` float32 cell features in small scene chunks
+    instead of allocating a multi-GB full `(len(scene_idx), 112, 20, 20)` matrix at once.
+    When `picked_valid_idx` is None, returns all valid cells across `scene_idx`.
+    """
+    n_feats = len(worldnet_lgbm_feature_names())
+    if len(scene_idx) == 0:
+        return np.empty((0, n_feats), dtype=np.float32)
+
+    if picked_valid_idx is None:
+        total_valid = int((ds["C"][scene_idx] > 0).sum())
+        out = np.empty((total_valid, n_feats), dtype=np.float32)
+        pos = 0
+        for s0 in range(0, len(scene_idx), chunk_scenes):
+            c_idx = scene_idx[s0 : s0 + chunk_scenes]
+            valid_c = ds["C"][c_idx] > 0
+            x_c = np.moveaxis(_extract_lgbm_cell_matrix(ds, c_idx), 1, -1)[valid_c]
+            n_c = len(x_c)
+            out[pos : pos + n_c] = x_c
+            pos += n_c
+        return out
+
+    pick = np.asarray(picked_valid_idx, dtype=np.int64)
+    if len(pick) == 0:
+        return np.empty((0, n_feats), dtype=np.float32)
+
+    order = np.argsort(pick, kind="mergesort")
+    pick_sorted = pick[order]
+    out_sorted = np.empty((len(pick_sorted), n_feats), dtype=np.float32)
+
+    valid_base = 0
+    cursor = 0
+    n_pick = len(pick_sorted)
+    for s0 in range(0, len(scene_idx), chunk_scenes):
+        if cursor >= n_pick:
+            break
+        c_idx = scene_idx[s0 : s0 + chunk_scenes]
+        valid_c = ds["C"][c_idx] > 0
+        n_valid_c = int(valid_c.sum())
+        hi = valid_base + n_valid_c
+        end = int(np.searchsorted(pick_sorted, hi, side="left"))
+        if end > cursor:
+            x_c = np.moveaxis(_extract_lgbm_cell_matrix(ds, c_idx), 1, -1)[valid_c]
+            out_sorted[cursor:end] = x_c[pick_sorted[cursor:end] - valid_base]
+            cursor = end
+        valid_base = hi
+
+    out = np.empty_like(out_sorted)
+    out[order] = out_sorted
+    return out
+
+
 def _fit_lgbm_and_season_with_early(
     ds: dict[str, Any],
     kfolds: dict[str, Any],
@@ -138,24 +197,45 @@ def _fit_lgbm_and_season_with_early(
 
         valid_tr = ds["C"][tr_idx] > 0
         valid_va = ds["C"][va_idx] > 0
-        X_tr = np.moveaxis(_extract_lgbm_cell_matrix(ds, tr_idx), 1, -1)[valid_tr]
-        X_va = np.moveaxis(_extract_lgbm_cell_matrix(ds, va_idx), 1, -1)[valid_va]
-
         Y_tr_phys = np.moveaxis(ds["Y"][tr_idx], (1, 2), (-2, -1))[valid_tr]
         Y_tr_scal = to_scale(Y_tr_phys.astype(np.float64), lib=np)
         place_tr = np.broadcast_to(ds["place"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
         days_tr = np.broadcast_to(ds["days"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
         days_va = np.broadcast_to(ds["days"][va_idx][:, None, None], valid_va.shape)[valid_va]
 
+        # Precompute exact balanced picks for all 18 (gas, lead) heads so X_tr is extracted once in chunks
+        picks: dict[tuple[int, int], np.ndarray] = {}
+        ok_map: dict[tuple[int, int], np.ndarray] = {}
+        all_picks: list[np.ndarray] = []
+        for g_idx in range(3):
+            for h_idx in range(6):
+                y_s = Y_tr_scal[:, h_idx, g_idx]
+                y_p = Y_tr_phys[:, h_idx, g_idx]
+                ok = np.where(np.isfinite(y_s) & np.isfinite(y_p))[0]
+                ok_map[(g_idx, h_idx)] = ok
+                if len(ok) >= 20:
+                    pk = _even_place_rows(place_tr, ok, max_train_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
+                    picks[(g_idx, h_idx)] = pk
+                    all_picks.append(pk)
+
+        if all_picks:
+            union_pick = np.unique(np.concatenate(all_picks))
+            X_tr_union = _extract_lgbm_selected_rows(ds, tr_idx, picked_valid_idx=union_pick)
+        else:
+            union_pick = np.empty((0,), dtype=np.int64)
+            X_tr_union = np.empty((0, len(worldnet_lgbm_feature_names())), dtype=np.float32)
+
+        X_va = _extract_lgbm_selected_rows(ds, va_idx, picked_valid_idx=None)
+
         has_es = len(es_idx) > 0
         if has_es:
             valid_es = ds["C"][es_idx] > 0
-            X_es = np.moveaxis(_extract_lgbm_cell_matrix(ds, es_idx), 1, -1)[valid_es]
+            X_es = _extract_lgbm_selected_rows(ds, es_idx, picked_valid_idx=None)
             Y_es_phys = np.moveaxis(ds["Y"][es_idx], (1, 2), (-2, -1))[valid_es]
             early_y_s_by_fold[f] = to_scale(Y_es_phys.astype(np.float64), lib=np).astype(np.float32)
             pred_es_s = np.full((len(X_es), 6, 3), np.nan, dtype=np.float32)
         else:
-            X_es = np.empty((0, X_tr.shape[1]), dtype=np.float32)
+            X_es = np.empty((0, X_va.shape[1]), dtype=np.float32)
             early_y_s_by_fold[f] = np.empty((0, 6, 3), dtype=np.float32)
             pred_es_s = np.empty((0, 6, 3), dtype=np.float32)
 
@@ -164,17 +244,16 @@ def _fit_lgbm_and_season_with_early(
 
         for g_idx in range(3):
             for h_idx in range(6):
-                y_s = Y_tr_scal[:, h_idx, g_idx]
-                y_p = Y_tr_phys[:, h_idx, g_idx]
-                ok = np.where(np.isfinite(y_s) & np.isfinite(y_p))[0]
+                ok = ok_map[(g_idx, h_idx)]
                 if len(ok) < 20:
                     continue
 
-                sb = SeasonOnlyBaseline().fit(days_tr[ok], y_p[ok])
+                sb = SeasonOnlyBaseline().fit(days_tr[ok], Y_tr_phys[ok, h_idx, g_idx])
                 sea_va_p[:, h_idx, g_idx] = sb.predict(days_va).astype(np.float32)
 
-                pick = _even_place_rows(place_tr, ok, max_train_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
-                lo, hi = np.percentile(y_s[pick], (0.2, 99.8))
+                pick = picks[(g_idx, h_idx)]
+                pos_in_union = np.searchsorted(union_pick, pick)
+                lo, hi = np.percentile(Y_tr_scal[pick, h_idx, g_idx], (0.2, 99.8))
                 min_child = 300 if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
                 mdl = lgb.LGBMRegressor(
                     n_estimators=n_estimators,
@@ -189,11 +268,13 @@ def _fit_lgbm_and_season_with_early(
                     random_state=seed + 37 * f + 17 * g_idx + h_idx,
                     verbose=-1,
                 )
-                mdl.fit(X_tr[pick], np.clip(y_s[pick], lo, hi))
+                mdl.fit(X_tr_union[pos_in_union], np.clip(Y_tr_scal[pick, h_idx, g_idx], lo, hi))
                 pred_va_s[:, h_idx, g_idx] = mdl.predict(X_va).astype(np.float32)
                 if has_es and len(X_es) > 0:
                     pred_es_s[:, h_idx, g_idx] = mdl.predict(X_es).astype(np.float32)
 
+        del X_tr_union, X_va, X_es, Y_tr_phys, Y_tr_scal
+        gc.collect()
         oof_val_lgb_s.append(pred_va_s)
         oof_val_sea_s.append(to_scale(sea_va_p.astype(np.float64), lib=np).astype(np.float32))
         early_lgb_s_by_fold[f] = pred_es_s
@@ -300,6 +381,50 @@ def _evaluate_coral_ceteris_paribus(
     }, region_rows
 
 
+def _score_uncertainty_method(
+    mname: str,
+    cov_dict: dict[float, tuple[np.ndarray, np.ndarray]],
+    y_oof_phys: np.ndarray,
+    y_oof_scal: np.ndarray,
+    tiles_oof: np.ndarray,
+    n_boot: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for nominal, tol in STAGE3_CQR_GATES.items():
+        lo_s, hi_s = cov_dict[nominal]
+        lo_p = _unscale_bound_single(lo_s)
+        hi_p = _unscale_bound_single(hi_s)
+        for g_idx, g_name in enumerate(GASES):
+            for h_idx, h_days in enumerate(HORIZONS_DAYS):
+                ev_s = evaluate_coverage_with_bootstrap(
+                    y_oof_scal[:, h_idx, g_idx], lo_s[:, h_idx, g_idx], hi_s[:, h_idx, g_idx],
+                    tile_ids=tiles_oof, nominal=nominal, tol=tol, n_boot=n_boot, seed=seed,
+                )
+                ev_p = evaluate_coverage_with_bootstrap(
+                    y_oof_phys[:, h_idx, g_idx], lo_p[:, h_idx, g_idx], hi_p[:, h_idx, g_idx],
+                    tile_ids=tiles_oof, nominal=nominal, tol=tol, n_boot=n_boot, seed=seed,
+                )
+                rows.append(
+                    {
+                        "method": mname,
+                        "gas": g_name,
+                        "lead_days": int(h_days),
+                        "nominal": float(nominal),
+                        "emp_coverage": round(float(ev_s["empirical_coverage"]), 4),
+                        "cov_ci_lo": round(float(ev_s["coverage_ci_lo"]), 4),
+                        "cov_ci_hi": round(float(ev_s["coverage_ci_hi"]), 4),
+                        "within_gate": bool(ev_s["within_tolerance_gate"]),
+                        "mean_width_toscale": round(float(ev_s["mean_width"]), 4),
+                        "mean_width_phys": round(float(ev_p["mean_width"]), 4),
+                        "n_tiles": int(ev_s["n_tiles"]),
+                    }
+                )
+        del lo_p, hi_p
+        gc.collect()
+    return rows
+
+
 def _evaluate_uncertainty_suite(
     ds: dict[str, Any],
     kfolds: dict[str, Any],
@@ -321,7 +446,8 @@ def _evaluate_uncertainty_suite(
     cpu_only: bool = False,
 ) -> list[dict[str, Any]]:
     """
-    Compare 3 uncertainty methods across `[0, 5, 15, 30, 60, 120]` d x 3 gases using whole-tile bootstrap:
+    Compare 3 uncertainty methods sequentially across `[0, 5, 15, 30, 60, 120]` d x 3 gases
+    using whole-tile bootstrap while keeping peak memory minimal:
       1. `worldnet_logvar_uncal`: raw Gaussian +/- z * sigma_scal from `narrow_no_land`
       2. `conformal_mix_early_cal`: Split normalized conformal around `Model 1 Mix` calibrated on disjoint `early_idx` tiles
       3. `split_cqr_quantilenet`: Romano et al. (2019) `SplitCQRCalibrator` pinball-loss QuantileNet + tile-grouped I2 split
@@ -329,7 +455,28 @@ def _evaluate_uncertainty_suite(
     rows: list[dict[str, Any]] = []
     z_map = {0.80: 1.28155, 0.95: 1.95996}
 
-    # 1 & 2: Compute calibrated Mix intervals per fold using fold's strictly disjoint early_idx tiles
+    # 1: worldnet_logvar_uncal (scored & freed before allocating conformal/CQR arrays)
+    print("[Uncertainty] Evaluating worldnet_logvar_uncal...", flush=True)
+    sig_uncal = np.clip(wn_oof_sigma_scal, 0.05, 10.0)
+    rows.extend(
+        _score_uncertainty_method(
+            "worldnet_logvar_uncal",
+            {
+                0.80: (wn_oof_scal - z_map[0.80] * sig_uncal, wn_oof_scal + z_map[0.80] * sig_uncal),
+                0.95: (wn_oof_scal - z_map[0.95] * sig_uncal, wn_oof_scal + z_map[0.95] * sig_uncal),
+            },
+            y_oof_phys,
+            y_oof_scal,
+            tiles_oof,
+            n_boot,
+            seed,
+        )
+    )
+    del sig_uncal
+    gc.collect()
+
+    # 2: conformal_mix_early_cal (scored & freed before SplitCQRCalibrator)
+    print("[Uncertainty] Evaluating conformal_mix_early_cal...", flush=True)
     mix_lo_80 = np.full_like(mix_oof_scal, np.nan)
     mix_hi_80 = np.full_like(mix_oof_scal, np.nan)
     mix_lo_95 = np.full_like(mix_oof_scal, np.nan)
@@ -362,20 +509,23 @@ def _evaluate_uncertainty_suite(
                 mix_lo_95[sl, h_idx, g_idx] = mix_oof_scal[sl, h_idx, g_idx] - q95 * sig_val[:, h_idx, g_idx]
                 mix_hi_95[sl, h_idx, g_idx] = mix_oof_scal[sl, h_idx, g_idx] + q95 * sig_val[:, h_idx, g_idx]
 
-    sig_uncal = np.clip(wn_oof_sigma_scal, 0.05, 10.0)
-    methods: dict[str, dict[float, tuple[np.ndarray, np.ndarray]]] = {
-        "worldnet_logvar_uncal": {
-            0.80: (wn_oof_scal - z_map[0.80] * sig_uncal, wn_oof_scal + z_map[0.80] * sig_uncal),
-            0.95: (wn_oof_scal - z_map[0.95] * sig_uncal, wn_oof_scal + z_map[0.95] * sig_uncal),
-        },
-        "conformal_mix_early_cal": {
-            0.80: (mix_lo_80, mix_hi_80),
-            0.95: (mix_lo_95, mix_hi_95),
-        },
-    }
+    rows.extend(
+        _score_uncertainty_method(
+            "conformal_mix_early_cal",
+            {0.80: (mix_lo_80, mix_hi_80), 0.95: (mix_lo_95, mix_hi_95)},
+            y_oof_phys,
+            y_oof_scal,
+            tiles_oof,
+            n_boot,
+            seed,
+        )
+    )
+    del mix_lo_80, mix_hi_80, mix_lo_95, mix_hi_95
+    gc.collect()
 
-    # 3: Romano et al. SplitCQRCalibrator trained on leak-free cell features (train_idx + early_idx)
+    # 3: Romano et al. SplitCQRCalibrator trained on sampled cell rows (`_extract_lgbm_selected_rows`)
     if run_split_cqr:
+        print("[Uncertainty] Fitting & evaluating split_cqr_quantilenet...", flush=True)
         cqr_lo_80 = np.full_like(mix_oof_scal, np.nan)
         cqr_hi_80 = np.full_like(mix_oof_scal, np.nan)
         cqr_lo_95 = np.full_like(mix_oof_scal, np.nan)
@@ -389,22 +539,36 @@ def _evaluate_uncertainty_suite(
             dev_idx = np.sort(np.r_[np.asarray(f_info["train_idx"], dtype=np.int64), np.asarray(f_info["early_idx"], dtype=np.int64)])
             va_idx = np.asarray(f_info["val_idx"], dtype=np.int64)
             valid_dev = ds["C"][dev_idx] > 0
-            valid_va = ds["C"][va_idx] > 0
-            X_dev = np.moveaxis(_extract_lgbm_cell_matrix(ds, dev_idx), 1, -1)[valid_dev]
-            X_va = np.moveaxis(_extract_lgbm_cell_matrix(ds, va_idx), 1, -1)[valid_va]
             Y_dev_s = to_scale(np.moveaxis(ds["Y"][dev_idx], (1, 2), (-2, -1))[valid_dev].astype(np.float64), lib=np).astype(np.float32)
             place_dev = np.broadcast_to(ds["place"][dev_idx][:, None, None], valid_dev.shape)[valid_dev]
             tiles_dev = np.broadcast_to(ds["tile_ids"][dev_idx][:, None, None], valid_dev.shape)[valid_dev]
 
+            cqr_picks: dict[int, np.ndarray] = {}
+            all_cqr_picks: list[np.ndarray] = []
+            for g_idx in range(3):
+                has_any = np.where(np.isfinite(Y_dev_s[:, :, g_idx]).any(axis=1))[0]
+                if len(has_any) >= 40:
+                    pk = _even_place_rows(place_dev, has_any, max_cqr_rows, seed=seed + 50 * f + g_idx)
+                    cqr_picks[g_idx] = pk
+                    all_cqr_picks.append(pk)
+
+            if all_cqr_picks:
+                union_pick = np.unique(np.concatenate(all_cqr_picks))
+                X_dev_union = _extract_lgbm_selected_rows(ds, dev_idx, picked_valid_idx=union_pick)
+            else:
+                union_pick = np.empty((0,), dtype=np.int64)
+                X_dev_union = np.empty((0, len(feat_names)), dtype=np.float32)
+
+            X_va = _extract_lgbm_selected_rows(ds, va_idx, picked_valid_idx=None)
             n_va = len(X_va)
             sl = slice(offset, offset + n_va)
             offset += n_va
 
             for g_idx in range(3):
-                has_any = np.where(np.isfinite(Y_dev_s[:, :, g_idx]).any(axis=1))[0]
-                if len(has_any) < 40:
+                if g_idx not in cqr_picks:
                     continue
-                pick = _even_place_rows(place_dev, has_any, max_cqr_rows, seed=seed + 50 * f + g_idx)
+                pick = cqr_picks[g_idx]
+                pos_in_union = np.searchsorted(union_pick, pick)
                 cfg = QuantileTrainerConfig(
                     hidden_dim=64,
                     dropout=0.05,
@@ -422,7 +586,7 @@ def _evaluate_uncertainty_suite(
                     seed=seed + 10 * f + g_idx,
                 )
                 cal = SplitCQRCalibrator(cfg).fit(
-                    X_dev[pick],
+                    X_dev_union[pos_in_union],
                     Y_dev_s[pick, :, g_idx],
                     feature_names=feat_names,
                     tile_ids_dev=tiles_dev[pick],
@@ -436,42 +600,24 @@ def _evaluate_uncertainty_suite(
                     cqr_lo_95[sl, h_idx, g_idx] = iv95.q_lo
                     cqr_hi_95[sl, h_idx, g_idx] = iv95.q_hi
 
-        methods["split_cqr_quantilenet"] = {
-            0.80: (cqr_lo_80, cqr_hi_80),
-            0.95: (cqr_lo_95, cqr_hi_95),
-        }
+            del X_dev_union, X_va, Y_dev_s, place_dev, tiles_dev
+            gc.collect()
+            print(f"[Uncertainty] SplitCQR fold {f} complete.", flush=True)
 
-    # Evaluate empirical coverage & interval widths in BOTH to_scale and physical spaces
-    for mname, cov_dict in methods.items():
-        for nominal, tol in STAGE3_CQR_GATES.items():
-            lo_s, hi_s = cov_dict[nominal]
-            lo_p = _unscale_bound_single(lo_s)
-            hi_p = _unscale_bound_single(hi_s)
-            for g_idx, g_name in enumerate(GASES):
-                for h_idx, h_days in enumerate(HORIZONS_DAYS):
-                    ev_s = evaluate_coverage_with_bootstrap(
-                        y_oof_scal[:, h_idx, g_idx], lo_s[:, h_idx, g_idx], hi_s[:, h_idx, g_idx],
-                        tile_ids=tiles_oof, nominal=nominal, tol=tol, n_boot=n_boot, seed=seed,
-                    )
-                    ev_p = evaluate_coverage_with_bootstrap(
-                        y_oof_phys[:, h_idx, g_idx], lo_p[:, h_idx, g_idx], hi_p[:, h_idx, g_idx],
-                        tile_ids=tiles_oof, nominal=nominal, tol=tol, n_boot=n_boot, seed=seed,
-                    )
-                    rows.append(
-                        {
-                            "method": mname,
-                            "gas": g_name,
-                            "lead_days": int(h_days),
-                            "nominal": float(nominal),
-                            "emp_coverage": round(float(ev_s["empirical_coverage"]), 4),
-                            "cov_ci_lo": round(float(ev_s["coverage_ci_lo"]), 4),
-                            "cov_ci_hi": round(float(ev_s["coverage_ci_hi"]), 4),
-                            "within_gate": bool(ev_s["within_tolerance_gate"]),
-                            "mean_width_toscale": round(float(ev_s["mean_width"]), 4),
-                            "mean_width_phys": round(float(ev_p["mean_width"]), 4),
-                            "n_tiles": int(ev_s["n_tiles"]),
-                        }
-                    )
+        rows.extend(
+            _score_uncertainty_method(
+                "split_cqr_quantilenet",
+                {0.80: (cqr_lo_80, cqr_hi_80), 0.95: (cqr_lo_95, cqr_hi_95)},
+                y_oof_phys,
+                y_oof_scal,
+                tiles_oof,
+                n_boot,
+                seed,
+            )
+        )
+        del cqr_lo_80, cqr_hi_80, cqr_lo_95, cqr_hi_95
+        gc.collect()
+
     return rows
 
 
@@ -668,11 +814,13 @@ def run_stage3_dev_suite(
     # 2. Load/train WorldNet variants (seeded baseline/narrow/no_land + narrow_no_land + narrow_no_land_coral)
     oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
     ckpt_outputs: dict[str, dict[int, dict[str, Any]]] = {}
+    loss_curve_rows: list[dict[str, Any]] = []
     total_device_s = 0.0
 
     for var in variants:
         vname = str(var["name"])
         t_v0 = time.perf_counter()
+        print(f"[Stage3] Training/loading {vname} across {len(kfolds['folds'])} folds (n_gpus={n_gpus})...", flush=True)
         fold_out: dict[int, dict[str, Any]] = {}
         if n_gpus >= 2:
             with ThreadPoolExecutor(max_workers=2) as ex:
@@ -688,11 +836,44 @@ def run_stage3_dev_suite(
                 f_num = int(fi["fold"])
                 fold_out[f_num] = _run_one_fold_variant(ds, fi, var, epochs, patience, ckpt_dir, dev_str, seed)
 
-        ckpt_outputs[vname] = fold_out
+        for fi in kfolds["folds"]:
+            f_num = int(fi["fold"])
+            fo = fold_out[f_num]
+            for h_row in fo.get("history", ()):
+                loss_curve_rows.append(
+                    {
+                        "model": vname,
+                        "fold": f_num,
+                        "epoch": int(h_row["epoch"]),
+                        "train_loss": round(float(h_row.get("train_loss", float("nan"))), 6),
+                        "early_stop_norm_mse": round(float(h_row.get("early_stop_norm_mse", float("nan"))), 6),
+                        "best_epoch": int(fo.get("best_epoch", 0)),
+                    }
+                )
+
         oof_p = np.concatenate([fold_out[int(fi["fold"])]["pred_phys_cells"] for fi in kfolds["folds"]], axis=0)
         oof_s = np.concatenate([fold_out[int(fi["fold"])]["pred_scal_cells"] for fi in kfolds["folds"]], axis=0)
         fold_s = sum(float(fold_out[int(fi["fold"])]["elapsed_s"]) for fi in kfolds["folds"])
         total_device_s += fold_s
+        mean_ep = round(float(np.mean([fold_out[int(fi["fold"])]["best_epoch"] for fi in kfolds["folds"]])), 1)
+        print(f"[Stage3] Finished {vname}: wall={time.perf_counter() - t_v0:.1f}s, mean_best_epoch={mean_ep}", flush=True)
+
+        if vname == "narrow_no_land":
+            # Keep only state_dicts + cached val sigma for Step 7; drop duplicate OOF cell arrays immediately
+            ckpt_outputs[vname] = {
+                int(fi["fold"]): {
+                    "state_dict": fold_out[int(fi["fold"])]["state_dict"],
+                    **(
+                        {"pred_sigma_scal_cells": fold_out[int(fi["fold"])]["pred_sigma_scal_cells"]}
+                        if "pred_sigma_scal_cells" in fold_out[int(fi["fold"])]
+                        else {}
+                    ),
+                }
+                for fi in kfolds["folds"]
+            }
+        del fold_out
+        gc.collect()
+
         oof_store[vname] = (
             oof_p,
             oof_s,
@@ -700,11 +881,12 @@ def run_stage3_dev_suite(
                 "status": "OK",
                 "wall_s": round(time.perf_counter() - t_v0, 2),
                 "device_gpu_s": round(fold_s, 2),
-                "mean_best_epoch": round(float(np.mean([fold_out[int(fi["fold"])]["best_epoch"] for fi in kfolds["folds"]])), 1),
+                "mean_best_epoch": mean_ep,
             },
         )
 
     # 3. LightGBM + SeasonOnly across same 5 folds (plus early_idx predictions for Mix CQR)
+    print("[Stage3] Fitting LightGBM + SeasonOnly across 5 folds...", flush=True)
     t_lgb0 = time.perf_counter()
     lgb_res = _fit_lgbm_and_season_with_early(ds, kfolds, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
     oof_store["season_only"] = (
@@ -717,6 +899,7 @@ def run_stage3_dev_suite(
         lgb_res["lgb_scal"],
         {"status": "OK (CPU)", "wall_s": round(time.perf_counter() - t_lgb0, 2), "device_gpu_s": 0.0, "mean_best_epoch": 0.0},
     )
+    print(f"[Stage3] LightGBM complete in {time.perf_counter() - t_lgb0:.1f}s.", flush=True)
 
     # 4. Build Model 1 Mix blends in to_scale space
     lgb_s = lgb_res["lgb_scal"]
@@ -739,6 +922,7 @@ def run_stage3_dev_suite(
         oof_store[mix_name] = (mp, ms, {"status": "OK (Mix)", "wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0})
 
     # 5. Summary & per-lead comparisons vs reference model
+    print("[Stage3] Scoring summary & per-lead tile-bootstrapped tables...", flush=True)
     ref_name = "narrow_no_land" if scaled_mode else "baseline"
     base_phys, base_scal = oof_store[ref_name][0], oof_store[ref_name][1]
     narrow_phys, narrow_scal = oof_store["narrow_no_land"][0] if scaled_mode else oof_store["narrow_24_48_96"][0], oof_store["narrow_no_land"][1] if scaled_mode else oof_store["narrow_24_48_96"][1]
@@ -821,6 +1005,25 @@ def run_stage3_dev_suite(
             row["verdict"] = "KEEP" if (pass_gain and no_hurt) else "REJECT"
         summary_rows.append(row)
 
+    # Write partial summary/per_lead/loss_curve outputs immediately so results are preserved early
+    prefix_tmp = "scaled300" if scaled_mode else "stage3"
+    out_path.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(summary_rows).to_csv(out_path / f"{prefix_tmp}_summary.csv", index=False)
+    pd.DataFrame(per_lead_rows).to_csv(out_path / f"{prefix_tmp}_per_lead.csv", index=False)
+    if loss_curve_rows:
+        pd.DataFrame(loss_curve_rows).to_csv(out_path / f"{prefix_tmp}_loss_curves.csv", index=False)
+
+    # Compute within_vs_cross_place now and run CORAL verdict before trimming oof_store
+    within_cross_rows = _compute_within_vs_cross_place_r2(
+        y_oof_scal,
+        {
+            "narrow_no_land": oof_store["narrow_no_land"][1],
+            "lightgbm_toscale_reg": oof_store["lightgbm_toscale_reg"][1],
+            "mix_narrow_no_land": oof_store["mix_narrow_no_land"][1],
+        },
+        tiles_oof=tiles_oof,
+    )
+
     # 6. Ceteris-paribus CORAL verdict (`narrow_no_land_coral` vs `narrow_no_land`)
     if not scaled_mode and "narrow_no_land_coral" in oof_store:
         coral_eval, coral_region_rows = _evaluate_coral_ceteris_paribus(
@@ -841,12 +1044,23 @@ def run_stage3_dev_suite(
         coral_eval = {"overall_adopt_coral": False, "skipped_scaled_mode": bool(scaled_mode)}
         coral_region_rows = []
 
-    # 7. Predict early_idx + val_idx log_var & shortcut probes on `narrow_no_land`
+    # Keep only the 3 arrays still needed by Steps 7 & 8, freeing ~3.5-4.5 GB before SplitCQR
+    tot_p = oof_store["narrow_no_land"][0]
+    wn_oof_scal = oof_store["narrow_no_land"][1]
+    mix_oof_scal = oof_store["mix_narrow_no_land"][1]
+    del oof_store, base_phys, base_scal, narrow_phys, narrow_scal, p_phys, p_scal, lgb_s
+    for k_drop in ("lgb_phys", "lgb_scal", "sea_phys", "sea_scal"):
+        lgb_res.pop(k_drop, None)
+    gc.collect()
+
+    # 7. Predict early_idx + val_idx log_var & stream shortcut probes one at a time on `narrow_no_land`
+    print("[Stage3] Running early_idx sigma & streaming shortcut probes...", flush=True)
     nnl_var = [v for v in variants if v["name"] == "narrow_no_land"][0]
     dev_infer = "cuda:0" if n_gpus >= 1 else "cpu"
     early_wn_s, early_wn_sig, val_wn_sig_list = {}, {}, []
-    probes_by_name: dict[str, list[np.ndarray]] = {p: [] for p in ("total", "land_only", "no_past_images", "other_date", "blue_other_date", "other_place", "no_sun")}
+    probe_names = ("total", "land_only", "no_past_images", "other_date", "blue_other_date", "other_place", "no_sun")
 
+    st_full_by_fold: dict[int, dict[str, Any]] = {}
     for fi in kfolds["folds"]:
         f = int(fi["fold"])
         tr_idx = np.asarray(fi["train_idx"], dtype=np.int64)
@@ -854,9 +1068,10 @@ def run_stage3_dev_suite(
         va_idx = np.asarray(fi["val_idx"], dtype=np.int64)
         sd_fold = ckpt_outputs["narrow_no_land"][f]["state_dict"]
         st_full = compute_train_stats(ds, tr_idx, dev_infer)
+        st_full_by_fold[f] = st_full
 
         if "pred_sigma_scal_cells" in ckpt_outputs["narrow_no_land"][f]:
-            val_wn_sig_list.append(ckpt_outputs["narrow_no_land"][f]["pred_sigma_scal_cells"])
+            val_wn_sig_list.append(ckpt_outputs["narrow_no_land"][f].pop("pred_sigma_scal_cells"))
         else:
             _, _, val_sig = predict_fold_cells(ds, tr_idx, va_idx, sd_fold, nnl_var, device=dev_infer, probe="total", seed=seed + f, st_full=st_full)
             val_wn_sig_list.append(val_sig)
@@ -868,26 +1083,46 @@ def run_stage3_dev_suite(
             early_wn_s[f] = np.empty((0, 6, 3), dtype=np.float32)
             early_wn_sig[f] = np.empty((0, 6, 3), dtype=np.float32)
 
-        for pname in probes_by_name:
-            if pname == "total":
-                probes_by_name[pname].append(ckpt_outputs["narrow_no_land"][f]["pred_phys_cells"])
-            else:
-                pp, _, _ = predict_fold_cells(ds, tr_idx, va_idx, sd_fold, nnl_var, device=dev_infer, probe=pname, seed=seed + f, st_full=st_full)
-                probes_by_name[pname].append(pp)
-
     wn_oof_sig = np.concatenate(val_wn_sig_list, axis=0)
+    del val_wn_sig_list
+    gc.collect()
+
     probe_rows: list[dict[str, Any]] = []
-    tot_p = np.concatenate(probes_by_name["total"], axis=0)
-    for pname, chunks in probes_by_name.items():
-        p_arr = np.concatenate(chunks, axis=0)
+    tot_r2 = {
+        h_idx: [r2_score(y_oof_phys[:, h_idx, g_idx], tot_p[:, h_idx, g_idx]) for g_idx in range(3)]
+        for h_idx in (0, 3)
+    }
+    for pname in probe_names:
+        if pname == "total":
+            p_arr = tot_p
+        else:
+            chunks = []
+            for fi in kfolds["folds"]:
+                f = int(fi["fold"])
+                tr_idx = np.asarray(fi["train_idx"], dtype=np.int64)
+                va_idx = np.asarray(fi["val_idx"], dtype=np.int64)
+                pp, _, _ = predict_fold_cells(
+                    ds, tr_idx, va_idx, ckpt_outputs["narrow_no_land"][f]["state_dict"],
+                    nnl_var, device=dev_infer, probe=pname, seed=seed + f, st_full=st_full_by_fold[f],
+                )
+                chunks.append(pp)
+            p_arr = np.concatenate(chunks, axis=0)
+            del chunks
+
         for h_idx in (0, 3):  # Lead 0 d and Lead 30 d
             row_pr: dict[str, Any] = {"probe": pname, "lead_days": int(HORIZONS_DAYS[h_idx])}
             for g_idx, g_name in enumerate(GASES):
                 r_val = r2_score(y_oof_phys[:, h_idx, g_idx], p_arr[:, h_idx, g_idx])
-                r_tot = r2_score(y_oof_phys[:, h_idx, g_idx], tot_p[:, h_idx, g_idx])
+                r_tot = tot_r2[h_idx][g_idx]
                 row_pr[f"{g_name}_R2_phys"] = round(r_val, 4)
                 row_pr[f"{g_name}_delta_vs_total"] = round(r_val - r_tot, 4) if (np.isfinite(r_val) and np.isfinite(r_tot)) else None
             probe_rows.append(row_pr)
+        if pname != "total":
+            del p_arr
+            gc.collect()
+
+    del tot_p, ckpt_outputs, st_full_by_fold
+    gc.collect()
 
     # 8. Uncertainty calibration suite (80 +/- 2%, 95 +/- 1%, tile-bootstrapped)
     cqr_rows = _evaluate_uncertainty_suite(
@@ -896,9 +1131,9 @@ def run_stage3_dev_suite(
         y_oof_phys=y_oof_phys,
         y_oof_scal=y_oof_scal,
         tiles_oof=tiles_oof,
-        wn_oof_scal=oof_store["narrow_no_land"][1],
+        wn_oof_scal=wn_oof_scal,
         wn_oof_sigma_scal=wn_oof_sig,
-        mix_oof_scal=oof_store["mix_narrow_no_land"][1],
+        mix_oof_scal=mix_oof_scal,
         early_wn_scal_by_fold=early_wn_s,
         early_wn_sig_by_fold=early_wn_sig,
         early_lgb_scal_by_fold=lgb_res["early_lgb_s_by_fold"],
@@ -911,16 +1146,7 @@ def run_stage3_dev_suite(
         cpu_only=cpu_only,
     )
 
-    # 9. Within-place vs cross-place R2 + 25/50/75/100% tile-scaling curve
-    within_cross_rows = _compute_within_vs_cross_place_r2(
-        y_oof_scal,
-        {
-            "narrow_no_land": oof_store["narrow_no_land"][1],
-            "lightgbm_toscale_reg": oof_store["lightgbm_toscale_reg"][1],
-            "mix_narrow_no_land": oof_store["mix_narrow_no_land"][1],
-        },
-        tiles_oof=tiles_oof,
-    )
+    # 9. Optional 25/50/75/100% tile-scaling curve
     scale_curve_rows = (
         _run_train_tile_scaling_curve(ds, kfolds, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
         if run_scale_curve
@@ -935,6 +1161,7 @@ def run_stage3_dev_suite(
         "total_wall_s": round(time.perf_counter() - t_suite0, 2),
         "summary_table": summary_rows,
         "per_lead_table": per_lead_rows,
+        "training_loss_curves": loss_curve_rows,
         "coral_evaluation": coral_eval,
         "coral_region_rows": coral_region_rows,
         "cqr_coverage_table": cqr_rows,
