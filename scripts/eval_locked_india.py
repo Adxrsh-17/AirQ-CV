@@ -5,6 +5,7 @@ ONLY run after dev modeling is completely frozen AND all India shards pass prove
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import glob
 import json
 import os
@@ -13,8 +14,13 @@ import sys
 
 import pandas as pd
 
-from worldnet.cv import audit_tile_inventory_and_provenance, build_fixed_dev_tile_kfolds
-from worldnet.dataset import load_worldnet_dataset_from_tiles
+from worldnet.cv import (
+    DEFAULT_INDIA_COORDS_FILE,
+    audit_tile_inventory_and_provenance,
+    build_fixed_dev_tile_kfolds,
+    build_nested_matched_scaling_kfolds,
+)
+from worldnet.dataset import apply_dev_label_cutoff, load_worldnet_dataset_from_tiles
 from worldnet.final_locked_eval import evaluate_locked_india
 
 
@@ -34,6 +40,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-cqr", action="store_true")
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--cpu-only", action="store_true")
+    p.add_argument("--india-coords-file", default=str(DEFAULT_INDIA_COORDS_FILE))
+    p.add_argument("--use-matched-scaling-kfolds", action="store_true", help="Use nested matched scaling kfolds (`scale_all`) so checkpoint signatures match 500p runs.")
+    p.add_argument("--scale-name", default="scale_all")
+    p.add_argument("--verify-checkpoints", action="store_true")
+    p.add_argument("--verify-commit-hash", default="")
     return p.parse_args(argv)
 
 
@@ -56,7 +67,39 @@ def main(argv: list[str] | None = None) -> int:
 
     ds_dev = load_worldnet_dataset_from_tiles(tile_dirs=dirs, exclude_countries=("IND",))
     ds_india = load_worldnet_dataset_from_tiles(tile_dirs=dirs, exclude_countries=(), include_countries=("IND",))
-    kfolds = build_fixed_dev_tile_kfolds(ds_dev, n_folds=5, buffer_km=250.0, seed=2026)
+
+    out_path = Path(args.out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    # Enforce real-calendar dev cutoff & metadata-only 250 km India buffer on dev folds
+    cutoff_audit = apply_dev_label_cutoff(ds_dev, cutoff_date=dt.date(2024, 12, 31))
+    (out_path / "masked_label_counts_dev.json").write_text(json.dumps(cutoff_audit, indent=2), encoding="utf-8")
+
+    # Write actual India metadata coordinates from ds_india (never targets) or verify file
+    ind_meta_path = out_path / "india_tile_coords.csv"
+    pd.DataFrame([
+        {"tile_id": m["tile"], "country": m["country"], "kind": m.get("kind", ""), "lat": m["lat"], "lon": m["lon"]}
+        for m in ds_india["tile_meta"]
+    ]).to_csv(ind_meta_path, index=False)
+
+    if args.use_matched_scaling_kfolds:
+        nested = build_nested_matched_scaling_kfolds(
+            ds_dev,
+            n_folds=5,
+            buffer_km=250.0,
+            india_coords_file=ind_meta_path,
+            label_cutoff_date=dt.date(2024, 12, 31),
+            seed=2026,
+        )
+        kfolds = nested["scale_kfolds"][args.scale_name]
+    else:
+        kfolds = build_fixed_dev_tile_kfolds(
+            ds_dev,
+            n_folds=5,
+            buffer_km=250.0,
+            india_coords_file=ind_meta_path,
+            label_cutoff_date=dt.date(2024, 12, 31),
+            seed=2026,
+        )
 
     res = evaluate_locked_india(
         ds_dev=ds_dev,
@@ -74,11 +117,15 @@ def main(argv: list[str] | None = None) -> int:
         n_boot=args.n_boot,
         seed=2026,
         cpu_only=args.cpu_only,
+        verify_checkpoints=args.verify_checkpoints,
+        verify_commit_hash=(args.verify_commit_hash or None),
+        scale_name=args.scale_name,
+        out_dir=out_path,
     )
     res["provenance"] = prov
+    res["dev_cutoff_audit"] = cutoff_audit
+    res["dev_india_buffer_removed"] = kfolds.get("india_buffer_removed", [])
 
-    out_path = Path(args.out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
     (out_path / "locked_india_results.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
     pd.DataFrame(res["summary_table"]).to_csv(out_path / "locked_india_summary.csv", index=False)
     pd.DataFrame(res["per_lead_table"]).to_csv(out_path / "locked_india_per_lead.csv", index=False)

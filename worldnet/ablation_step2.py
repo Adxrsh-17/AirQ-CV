@@ -475,6 +475,7 @@ def predict_fold_cells(
     seed: int = 2026,
     st_full: dict[str, torch.Tensor] | None = None,
     loaded_model: WorldNet | None = None,
+    label_cutoff_date: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Predict cell-level `(pred_phys, pred_scal, sigma_scal)` over `eval_idx[C > 0]` for any fold

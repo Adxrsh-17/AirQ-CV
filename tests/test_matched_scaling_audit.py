@@ -265,7 +265,7 @@ def test_fixes_3_5_6_and_gate_c_end_to_end(tmp_path: Path):
     res = json.loads((ms_out / "matched_scaling_results.json").read_text(encoding="utf-8"))
     assert res["pool_sizes"] == {"scale_85": 10, "scale_250": 13, "scale_all": 16}
     assert set(res["frozen_models"]) == {
-        "season_only", "solar_date_lgbm", "lightgbm_toscale_reg", "narrow_no_land", "mix_narrow_no_land"
+        "season_only", "solar_date_lgbm", "lightgbm_toscale_reg", "narrow_no_land", "mix_narrow_no_land", "mix_early_cal"
     }
 
     # Verify full OOF predictions (zero subsampling) and identical eval tiles across scales

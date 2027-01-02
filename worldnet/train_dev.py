@@ -327,10 +327,9 @@ def predict_worldnet_with_probes(
 
 
 def _extract_lgbm_cell_matrix(ds: dict[str, Any], idx: np.ndarray) -> np.ndarray:
-    """Gather `(len(idx), 112, 20, 20)` features (`lgbm_X` + causal non-blue `F_land`)."""
-    f_land = ds["F"][ds["place"][idx], : 2 * len(LAND_BAND_INDICES)].copy()
-    f_land[~ds["fine_ok"][idx]] = np.nan
-    return np.concatenate([ds["lgbm_X"][idx], f_land], axis=1).astype(np.float32)
+    """Gather `(len(idx), 112, 20, 20)` features (`L20/W5x5/TileMean/Hm/DiffHm/sun` + causal `F_land`)."""
+    from worldnet.cv import _extract_lgbm_cell_matrix as _cv_extract_lgbm_cell_matrix
+    return _cv_extract_lgbm_cell_matrix(ds, idx)
 
 
 def train_lightgbm_dev_half(

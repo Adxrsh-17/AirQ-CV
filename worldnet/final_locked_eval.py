@@ -10,6 +10,8 @@ Strict scientific invariants:
 """
 from __future__ import annotations
 
+import datetime as dt
+import gc
 import glob
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import time
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import torch
 
 from calibration.cqr import (
@@ -27,12 +30,18 @@ from calibration.cqr import (
 )
 from phase0.baselines import SeasonOnlyBaseline
 from phase0.eval_protocol import paired_tile_block_bootstrap, r2_score
-from worldnet.ablation_step2 import STEP2_VARIANTS, predict_fold_cells
+from phase0.splits import label_cutoff_rule_dict
+from worldnet.ablation_step2 import (
+    STEP2_VARIANTS,
+    build_checkpoint_signature,
+    load_verified_checkpoint,
+    predict_fold_cells,
+)
 from worldnet.architecture import GASES, HORIZONS_DAYS, from_scale, to_scale
 from worldnet.cv import (
     _even_place_rows,
-    _extract_lgbm_cell_matrix,
     audit_missing_labels_by_gas_and_lead,
+    extract_solar_date_scene_matrix,
     geodesic_distance_km,
     worldnet_lgbm_feature_names,
 )
@@ -40,6 +49,8 @@ from worldnet.dataset import compute_train_stats
 from worldnet.stage3_eval import (
     STAGE3_CQR_GATES,
     _compute_within_vs_cross_place_r2,
+    _extract_lgbm_selected_rows,
+    _fit_and_apply_early_cal_blend,
     _mix_predictions,
     _unscale_bound_single,
     build_stage3_variants,
@@ -53,7 +64,11 @@ def resolve_variant_spec(variant_name: str, coral_weight: float = 0.5) -> dict[s
     return all_v[variant_name]
 
 
-def _find_fold_checkpoints(variant_name: str, checkpoint_dirs: list[str] | None = None) -> dict[int, Path]:
+def _find_fold_checkpoints(
+    variant_name: str,
+    checkpoint_dirs: list[str] | None = None,
+    scale_name: str = "scale_all",
+) -> dict[int, Path]:
     roots = list(checkpoint_dirs or [])
     if os.path.isdir("/kaggle/input"):
         roots.append("/kaggle/input")
@@ -64,7 +79,9 @@ def _find_fold_checkpoints(variant_name: str, checkpoint_dirs: list[str] | None 
         for f in range(5):
             if f in found:
                 continue
-            matches = sorted(glob.glob(os.path.join(root, "**", f"{variant_name}_fold{f}.pt"), recursive=True))
+            # Prefer exact checkpoints_{scale_name} directory first when present
+            preferred = sorted(glob.glob(os.path.join(root, "**", f"checkpoints_{scale_name}", f"{variant_name}_fold{f}.pt"), recursive=True))
+            matches = preferred or sorted(glob.glob(os.path.join(root, "**", f"{variant_name}_fold{f}.pt"), recursive=True))
             if matches:
                 found[f] = Path(matches[0])
     return found
@@ -86,6 +103,10 @@ def evaluate_locked_india(
     n_boot: int = 500,
     seed: int = 2026,
     cpu_only: bool = False,
+    verify_checkpoints: bool = False,
+    verify_commit_hash: str | None = None,
+    scale_name: str = "scale_all",
+    out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run final one-shot evaluation on strictly locked `IND` & Tamil Nadu (`kind == 'TN'`)."""
     t0 = time.perf_counter()
@@ -102,24 +123,30 @@ def evaluate_locked_india(
 
     dev_str = "cuda:0" if (not cpu_only and torch.cuda.is_available()) else "cpu"
     variant = resolve_variant_spec(variant_name, coral_weight=coral_weight)
-    ckpt_map = _find_fold_checkpoints(variant_name, checkpoint_dirs=checkpoint_dirs)
+    ckpt_map = _find_fold_checkpoints(variant_name, checkpoint_dirs=checkpoint_dirs, scale_name=scale_name)
     if len(ckpt_map) != len(kfolds["folds"]):
         raise FileNotFoundError(
             f"Expected {len(kfolds['folds'])} checkpoints for '{variant_name}', found {sorted(ckpt_map)}."
         )
 
-    # Distance audit between unique dev and unique India tiles
-    d_lat = [float(m["lat"]) for m in ds_dev["tile_meta"]]
-    d_lon = [float(m["lon"]) for m in ds_dev["tile_meta"]]
+    # Distance audit strictly over eligible dev tiles actually used in kfolds vs unique India tiles
+    used_dev_tiles = sorted(
+        {str(t) for fi in kfolds["folds"] for k in ("train_tiles", "early_tiles", "val_tiles") for t in fi[k]}
+    )
+    meta_by_tile = {str(m["tile"]): m for m in ds_dev["tile_meta"]}
+    d_lat = [float(meta_by_tile[t]["lat"]) for t in used_dev_tiles if t in meta_by_tile]
+    d_lon = [float(meta_by_tile[t]["lon"]) for t in used_dev_tiles if t in meta_by_tile]
     i_lat = [float(m["lat"]) for m in ds_india["tile_meta"]]
     i_lon = [float(m["lon"]) for m in ds_india["tile_meta"]]
     d_mat = geodesic_distance_km(np.asarray(d_lat), np.asarray(d_lon), np.asarray(i_lat), np.asarray(i_lon))
     min_dev_to_ind_km = float(np.min(d_mat))
 
-    # India ground truth arrays over all valid sub-cells (C > 0)
+    # India ground truth arrays over all valid sub-cells (C > 0), extracted in chunks (OOM-free)
     ind_idx = np.arange(len(ds_india["X"]), dtype=np.int64)
     valid_ind = ds_india["C"] > 0
-    X_ind_lgbm = np.moveaxis(_extract_lgbm_cell_matrix(ds_india, ind_idx), 1, -1)[valid_ind]
+    X_ind_lgbm = _extract_lgbm_selected_rows(ds_india, ind_idx, picked_valid_idx=None, chunk_scenes=256)
+    sc_ind, cy_ind, cx_ind = np.where(valid_ind)
+    X_ind_sd = extract_solar_date_scene_matrix(ds_india, ind_idx)[sc_ind]
     Y_ind_phys = np.moveaxis(ds_india["Y"], (1, 2), (-2, -1))[valid_ind]
     Y_ind_scal = to_scale(Y_ind_phys.astype(np.float64), lib=np).astype(np.float32)
 
@@ -132,18 +159,27 @@ def evaluate_locked_india(
     wn_ind_scal_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
     wn_ind_sig_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
     lgb_ind_scal_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
+    sd_ind_scal_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
     sea_ind_phys_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
+    cal_ind_phys_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
+    cal_ind_scal_acc = np.zeros((n_ind_cells, 6, 3), dtype=np.float64)
     q80_folds = np.zeros((n_folds, 6, 3), dtype=np.float64)
     q95_folds = np.zeros((n_folds, 6, 3), dtype=np.float64)
 
     probe_names = ("total", "land_only", "no_past_images", "other_date", "blue_other_date", "other_place", "no_sun")
     probe_ind_scal_acc = {p: np.zeros((n_ind_cells, 6, 3), dtype=np.float64) for p in probe_names}
 
+    label_rule = label_cutoff_rule_dict(dt.date(2024, 12, 31))
     for fi_pos, fi in enumerate(kfolds["folds"]):
         f = int(fi["fold"])
         tr_idx = np.asarray(fi["train_idx"], dtype=np.int64)
         es_idx = np.asarray(fi["early_idx"], dtype=np.int64)
-        saved = torch.load(ckpt_map[f], map_location="cpu", weights_only=False)
+        if verify_checkpoints:
+            commit_req = verify_commit_hash or ds_dev.get("expected_commit_hash") or "unknown"
+            exp_sig = build_checkpoint_signature(fi, variant, scale_name, label_rule, commit_req, seed)
+            saved = load_verified_checkpoint(ckpt_map[f], exp_sig)
+        else:
+            saved = torch.load(ckpt_map[f], map_location="cpu", weights_only=False)
         sd = saved["state_dict"]
         st_full = compute_train_stats(ds_dev, tr_idx, dev_str)
 
@@ -165,8 +201,9 @@ def evaluate_locked_india(
             if pname == "total":
                 wn_ind_scal_acc += p_s / float(n_folds)
                 wn_ind_sig_acc += p_sig / float(n_folds)
+                fold_wn_ind_s = p_s
 
-        # WorldNet inference on strictly dev `early_idx` for leak-free Mix CQR calibration
+        # WorldNet inference on strictly dev `early_idx` for leak-free Mix CQR & early calibration
         if len(es_idx) > 0:
             _, es_wn_s, es_sig_s = predict_fold_cells(
                 ds=ds_dev, tr_idx=tr_idx, eval_idx=es_idx, state_dict=sd, variant=variant,
@@ -175,53 +212,124 @@ def evaluate_locked_india(
         else:
             es_wn_s = es_sig_s = np.empty((0, 6, 3), dtype=np.float32)
 
-        # LightGBM & SeasonOnly fit strictly on dev `tr_idx`
+        # LightGBM, Solar+Date LGBM, & SeasonOnly fit strictly on dev `tr_idx` (chunked OOM-free extraction)
         valid_tr = ds_dev["C"][tr_idx] > 0
-        X_tr = np.moveaxis(_extract_lgbm_cell_matrix(ds_dev, tr_idx), 1, -1)[valid_tr]
         Y_tr_p = np.moveaxis(ds_dev["Y"][tr_idx], (1, 2), (-2, -1))[valid_tr]
         Y_tr_s = to_scale(Y_tr_p.astype(np.float64), lib=np)
         place_tr = np.broadcast_to(ds_dev["place"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
         days_tr = np.broadcast_to(ds_dev["days"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
+        sc_tr_pos, _, _ = np.where(valid_tr)
+        X_tr_sd_all = extract_solar_date_scene_matrix(ds_dev, tr_idx)[sc_tr_pos]
 
-        if len(es_idx) > 0:
-            valid_es = ds_dev["C"][es_idx] > 0
-            X_es = np.moveaxis(_extract_lgbm_cell_matrix(ds_dev, es_idx), 1, -1)[valid_es]
-            Y_es_s = to_scale(np.moveaxis(ds_dev["Y"][es_idx], (1, 2), (-2, -1))[valid_es].astype(np.float64), lib=np)
-            pred_es_lgb_s = np.full((len(X_es), 6, 3), np.nan, dtype=np.float32)
-        else:
-            X_es = np.empty((0, X_tr.shape[1]), dtype=np.float32)
-            Y_es_s = pred_es_lgb_s = np.empty((0, 6, 3), dtype=np.float32)
-
+        picks_f: dict[tuple[int, int], np.ndarray] = {}
+        ok_f: dict[tuple[int, int], np.ndarray] = {}
+        all_picks_f: list[np.ndarray] = []
         for g_idx in range(3):
             for h_idx in range(6):
                 y_s = Y_tr_s[:, h_idx, g_idx]
                 y_p = Y_tr_p[:, h_idx, g_idx]
                 ok = np.where(np.isfinite(y_s) & np.isfinite(y_p))[0]
+                ok_f[(g_idx, h_idx)] = ok
+                if len(ok) >= 20:
+                    pk = _even_place_rows(place_tr, ok, max_lgbm_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
+                    picks_f[(g_idx, h_idx)] = pk
+                    all_picks_f.append(pk)
+
+        if all_picks_f:
+            union_pk = np.unique(np.concatenate(all_picks_f))
+            X_tr_union = _extract_lgbm_selected_rows(ds_dev, tr_idx, picked_valid_idx=union_pk, chunk_scenes=256)
+        else:
+            union_pk = np.empty((0,), dtype=np.int64)
+            X_tr_union = np.empty((0, X_ind_lgbm.shape[1]), dtype=np.float32)
+
+        if len(es_idx) > 0:
+            valid_es = ds_dev["C"][es_idx] > 0
+            X_es = _extract_lgbm_selected_rows(ds_dev, es_idx, picked_valid_idx=None, chunk_scenes=256)
+            sc_es_pos, _, _ = np.where(valid_es)
+            X_es_sd = extract_solar_date_scene_matrix(ds_dev, es_idx)[sc_es_pos]
+            Y_es_s = to_scale(np.moveaxis(ds_dev["Y"][es_idx], (1, 2), (-2, -1))[valid_es].astype(np.float64), lib=np)
+            pred_es_lgb_s = np.full((len(X_es), 6, 3), np.nan, dtype=np.float32)
+            pred_es_sd_s = np.full((len(X_es), 6, 3), np.nan, dtype=np.float32)
+        else:
+            X_es = np.empty((0, X_ind_lgbm.shape[1]), dtype=np.float32)
+            X_es_sd = np.empty((0, X_ind_sd.shape[1]), dtype=np.float32)
+            Y_es_s = pred_es_lgb_s = pred_es_sd_s = np.empty((0, 6, 3), dtype=np.float32)
+
+        fold_lgb_ind_s = np.zeros((n_ind_cells, 6, 3), dtype=np.float32)
+        fold_sd_ind_s = np.zeros((n_ind_cells, 6, 3), dtype=np.float32)
+        is_large_lgb = int(lgbm_estimators) >= 400
+        for g_idx in range(3):
+            for h_idx in range(6):
+                ok = ok_f[(g_idx, h_idx)]
                 if len(ok) < 20:
                     continue
+                y_s = Y_tr_s[:, h_idx, g_idx]
+                y_p = Y_tr_p[:, h_idx, g_idx]
                 sb = SeasonOnlyBaseline().fit(days_tr[ok], y_p[ok])
                 sea_ind_phys_acc[:, h_idx, g_idx] += sb.predict(days_ind) / float(n_folds)
 
-                pick = _even_place_rows(place_tr, ok, max_lgbm_rows, seed=seed + 100 * f + 10 * g_idx + h_idx)
+                pick = picks_f[(g_idx, h_idx)]
+                pos_u = np.searchsorted(union_pk, pick)
                 lo, hi = np.percentile(y_s[pick], (0.2, 99.8))
-                min_child = 300 if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
+                y_fit = np.clip(y_s[pick], lo, hi)
+                min_child = (200 if is_large_lgb else 300) if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
                 mdl = lgb.LGBMRegressor(
                     n_estimators=lgbm_estimators,
-                    learning_rate=0.05,
-                    num_leaves=47,
+                    learning_rate=(0.03 if is_large_lgb else 0.05),
+                    num_leaves=(63 if is_large_lgb else 47),
                     min_child_samples=min_child,
-                    subsample=0.7,
+                    subsample=(0.75 if is_large_lgb else 0.7),
                     subsample_freq=1,
                     colsample_bytree=0.5,
-                    reg_lambda=5.0,
+                    reg_lambda=(8.0 if is_large_lgb else 5.0),
                     n_jobs=(1 if os.name == "nt" else 4),
                     random_state=seed + 37 * f + 17 * g_idx + h_idx,
                     verbose=-1,
                 )
-                mdl.fit(X_tr[pick], np.clip(y_s[pick], lo, hi))
-                lgb_ind_scal_acc[:, h_idx, g_idx] += mdl.predict(X_ind_lgbm) / float(n_folds)
+                mdl.fit(X_tr_union[pos_u], y_fit)
+                p_ind_lgb = mdl.predict(X_ind_lgbm).astype(np.float32)
+                fold_lgb_ind_s[:, h_idx, g_idx] = p_ind_lgb
+                lgb_ind_scal_acc[:, h_idx, g_idx] += p_ind_lgb / float(n_folds)
                 if len(X_es) > 0:
                     pred_es_lgb_s[:, h_idx, g_idx] = mdl.predict(X_es).astype(np.float32)
+
+                # Solar + Date LightGBM baseline
+                mdl_sd = lgb.LGBMRegressor(
+                    n_estimators=min(lgbm_estimators, 300),
+                    learning_rate=0.05,
+                    num_leaves=31,
+                    min_child_samples=min_child,
+                    subsample=0.7,
+                    subsample_freq=1,
+                    colsample_bytree=0.8,
+                    reg_lambda=5.0,
+                    n_jobs=(1 if os.name == "nt" else 4),
+                    random_state=seed + 137 * f + 17 * g_idx + h_idx,
+                    verbose=-1,
+                )
+                mdl_sd.fit(X_tr_sd_all[pick], y_fit)
+                p_ind_sd = mdl_sd.predict(X_ind_sd).astype(np.float32)
+                fold_sd_ind_s[:, h_idx, g_idx] = p_ind_sd
+                sd_ind_scal_acc[:, h_idx, g_idx] += p_ind_sd / float(n_folds)
+                if len(X_es_sd) > 0:
+                    pred_es_sd_s[:, h_idx, g_idx] = mdl_sd.predict(X_es_sd).astype(np.float32)
+
+        # Leak-free fold early_idx calibration for mix_early_cal
+        f_cal_p, f_cal_s, _ = _fit_and_apply_early_cal_blend(
+            early_wn_s={f: es_wn_s},
+            early_lgb_s={f: pred_es_lgb_s},
+            early_sd_s={f: pred_es_sd_s},
+            early_y_s={f: Y_es_s},
+            val_wn_s=fold_wn_ind_s,
+            val_lgb_s=fold_lgb_ind_s,
+            val_sd_s=fold_sd_ind_s,
+            fold_slices=[(f, slice(0, n_ind_cells))],
+        )
+        cal_ind_phys_acc += f_cal_p / float(n_folds)
+        cal_ind_scal_acc += f_cal_s / float(n_folds)
+
+        del X_tr_union, X_tr_sd_all, X_es, X_es_sd, Y_tr_p, Y_tr_s, fold_lgb_ind_s, fold_sd_ind_s, f_cal_p, f_cal_s
+        gc.collect()
 
         # Calibrate standardized Mix conformal quantiles strictly on dev `early_idx`
         if len(es_idx) > 0:
@@ -243,18 +351,24 @@ def evaluate_locked_india(
 
     wn_s = wn_ind_scal_acc.astype(np.float32)
     lgb_s = lgb_ind_scal_acc.astype(np.float32)
+    sd_s = sd_ind_scal_acc.astype(np.float32)
     wn_sig = np.clip(wn_ind_sig_acc.astype(np.float32), 0.05, 10.0)
     wn_p = from_scale(np.clip(wn_s, -12.0, 12.0)).astype(np.float32)
     lgb_p = from_scale(np.clip(lgb_s, -12.0, 12.0)).astype(np.float32)
+    sd_p = from_scale(np.clip(sd_s, -12.0, 12.0)).astype(np.float32)
     mix_p, mix_s = _mix_predictions(wn_s, lgb_s, wn_weight=wn_weight_in_mix)
+    cal_p = cal_ind_phys_acc.astype(np.float32)
+    cal_s = cal_ind_scal_acc.astype(np.float32)
     sea_p = sea_ind_phys_acc.astype(np.float32)
     sea_s = to_scale(sea_p.astype(np.float64), lib=np).astype(np.float32)
 
     models_ind: dict[str, tuple[np.ndarray, np.ndarray]] = {
         "season_only": (sea_p, sea_s),
+        "solar_date_lgbm": (sd_p, sd_s),
         f"worldnet_{variant_name}": (wn_p, wn_s),
         "lightgbm_toscale_reg": (lgb_p, lgb_s),
         "model1_mix": (mix_p, mix_s),
+        "mix_early_cal": (cal_p, cal_s),
     }
 
     # Subsets to score
@@ -334,7 +448,6 @@ def evaluate_locked_india(
             np.concatenate([np.asarray(fi["val_idx"], dtype=np.int64) for fi in kfolds["folds"]])
         )
         valid_pool = ds_dev["C"][dev_pool_idx] > 0
-        X_dev_cqr = np.moveaxis(_extract_lgbm_cell_matrix(ds_dev, dev_pool_idx), 1, -1)[valid_pool]
         Y_dev_cqr = to_scale(
             np.moveaxis(ds_dev["Y"][dev_pool_idx], (1, 2), (-2, -1))[valid_pool].astype(np.float64), lib=np
         ).astype(np.float32)
@@ -342,17 +455,29 @@ def evaluate_locked_india(
         tiles_dev_cqr = np.broadcast_to(ds_dev["tile_ids"][dev_pool_idx][:, None, None], valid_pool.shape)[valid_pool]
         feat_names_cqr = worldnet_lgbm_feature_names()
 
+        cqr_picks: dict[int, np.ndarray] = {}
+        all_cqr_picks: list[np.ndarray] = []
+        for g_idx in range(3):
+            has_any = np.where(np.isfinite(Y_dev_cqr[:, :, g_idx]).any(axis=1))[0]
+            if len(has_any) >= 40:
+                pk = _even_place_rows(place_dev_cqr, has_any, max_cqr_rows, seed=seed + 300 + g_idx)
+                cqr_picks[g_idx] = pk
+                all_cqr_picks.append(pk)
+        if all_cqr_picks:
+            u_cqr_pk = np.unique(np.concatenate(all_cqr_picks))
+            X_dev_cqr_union = _extract_lgbm_selected_rows(ds_dev, dev_pool_idx, picked_valid_idx=u_cqr_pk, chunk_scenes=256)
+        else:
+            u_cqr_pk = np.empty((0,), dtype=np.int64)
+            X_dev_cqr_union = np.empty((0, len(feat_names_cqr)), dtype=np.float32)
+
         cqr_lo_80 = np.full_like(mix_s, np.nan)
         cqr_hi_80 = np.full_like(mix_s, np.nan)
         cqr_lo_95 = np.full_like(mix_s, np.nan)
         cqr_hi_95 = np.full_like(mix_s, np.nan)
         use_gpu_cqr = (not cpu_only) and torch.cuda.is_available()
 
-        for g_idx in range(3):
-            has_any = np.where(np.isfinite(Y_dev_cqr[:, :, g_idx]).any(axis=1))[0]
-            if len(has_any) < 40:
-                continue
-            pick = _even_place_rows(place_dev_cqr, has_any, max_cqr_rows, seed=seed + 300 + g_idx)
+        for g_idx, pick in cqr_picks.items():
+            pos_u = np.searchsorted(u_cqr_pk, pick)
             cfg = QuantileTrainerConfig(
                 hidden_dim=64,
                 dropout=0.05,
@@ -370,7 +495,7 @@ def evaluate_locked_india(
                 seed=seed + g_idx,
             )
             cal = SplitCQRCalibrator(cfg).fit(
-                X_dev_cqr[pick],
+                X_dev_cqr_union[pos_u],
                 Y_dev_cqr[pick, :, g_idx],
                 feature_names=feat_names_cqr,
                 tile_ids_dev=tiles_dev_cqr[pick],
@@ -388,6 +513,8 @@ def evaluate_locked_india(
             0.80: (cqr_lo_80, cqr_hi_80),
             0.95: (cqr_lo_95, cqr_hi_95),
         }
+        del X_dev_cqr_union, Y_dev_cqr
+        gc.collect()
     coverage_rows: list[dict[str, Any]] = []
     for sub_name in ("all_locked_india", "tamil_nadu"):
         mk = subsets[sub_name]
@@ -444,16 +571,37 @@ def evaluate_locked_india(
     )
     missing_ind = audit_missing_labels_by_gas_and_lead(ds_india)
 
+    india_export: dict[str, Any] = {}
+    if out_dir is not None:
+        from worldnet.stage3_eval import _write_full_oof_predictions
+
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(ds_india["tile_meta"]).to_csv(out_path / "india_tiles.csv", index=False)
+        pd.DataFrame([meta_by_tile[t] for t in used_dev_tiles if t in meta_by_tile]).to_csv(out_path / "dev_tiles_used.csv", index=False)
+        india_export = _write_full_oof_predictions(
+            out_path=out_path,
+            scale_name="locked_india",
+            ds=ds_india,
+            y_oof_phys=Y_ind_phys,
+            oof_store={k: (v[0], v[1], {}) for k, v in models_ind.items()},
+            oof_scene_idx=sc_ind.astype(np.int32),
+            oof_cell_y=cy_ind.astype(np.uint8),
+            oof_cell_x=cx_ind.astype(np.uint8),
+            oof_fold=np.zeros(n_ind_cells, dtype=np.int8),
+        )
+
     return {
         "mode": "final_one_shot_locked_india_evaluation",
         "frozen_variant": variant_name,
         "wn_weight_in_mix": float(wn_weight_in_mix),
-        "n_dev_tiles": int(len(ds_dev["tile_meta"])),
+        "n_dev_tiles": int(len(used_dev_tiles)),
         "n_india_tiles": int(len(ds_india["tile_meta"])),
         "n_tn_tiles": int(sum(1 for m in ds_india["tile_meta"] if m.get("kind") == "TN")),
         "min_dev_to_india_km": round(min_dev_to_ind_km, 2),
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "missing_labels_india": missing_ind,
+        "india_export": india_export,
         "summary_table": summary_rows,
         "per_lead_table": per_lead_rows,
         "cqr_coverage_table": coverage_rows,

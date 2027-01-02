@@ -705,7 +705,16 @@ def worldnet_lgbm_feature_names() -> list[str]:
 def _extract_lgbm_cell_matrix(ds: dict[str, Any], idx: np.ndarray) -> np.ndarray:
     f_land = ds["F"][ds["place"][idx], : 2 * len(LAND_BAND_INDICES)].copy()
     f_land[~ds["fine_ok"][idx]] = np.nan
-    return np.concatenate([ds["lgbm_X"][idx], f_land], axis=1).astype(np.float32)
+    if "lgbm_X" in ds:
+        return np.concatenate([ds["lgbm_X"][idx], f_land], axis=1).astype(np.float32)
+    from worldnet.dataset import _around_5x5
+    L20 = ds["L20"][idx].astype(np.float32)
+    W20 = _around_5x5(L20)
+    G20 = np.nanmean(L20, axis=(2, 3), keepdims=True)
+    G20_b = np.broadcast_to(G20, L20.shape)
+    Hm = ds["Hm"][idx].astype(np.float32)
+    sun_b = np.broadcast_to(ds["sun"][idx][:, :, None, None], (len(idx), 4, 20, 20))
+    return np.concatenate([L20, W20, G20_b, Hm, L20 - Hm, sun_b, f_land], axis=1).astype(np.float32)
 
 
 def _even_place_rows(place_ids: np.ndarray, valid_idx: np.ndarray, max_rows: int, seed: int = 0) -> np.ndarray:

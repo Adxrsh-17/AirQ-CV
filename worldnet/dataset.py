@@ -232,8 +232,9 @@ def load_worldnet_dataset_from_tiles(
     min_cell_valid_frac: float = MIN_CELL_CLEAR_FRAC,
 ) -> dict[str, Any]:
     """
-    Load raw `w_*.npz` files from merged/shard directories and prepare all causal
-    WorldNet + LightGBM inputs in memory (`~1.5 GB` for 100 pilot tiles, zero disk thrash).
+    Two-pass preallocated loader converting `w_*.npz` tiles into causal WorldNet tensors
+    with zero list+concatenate duplication and without storing a multi-GB `lgbm_X` tensor.
+    Steady RAM for ~444 tiles (~24.7k scenes) is ~8.5 GB (peak < 9 GB).
     """
     files: list[str] = []
     seen_names: set[str] = set()
@@ -248,120 +249,126 @@ def load_worldnet_dataset_from_tiles(
 
     excl = {str(c).upper() for c in exclude_countries}
     incl = {str(c).upper() for c in include_countries} if include_countries is not None else None
-    X80_all, S20_all, C20_all, Y_all = [], [], [], []
-    Hm_all, Hs_all, F_all, fine_ok_all, sun_all = [], [], [], [], []
-    lgbm_blocks = []
-    place_ids, countries, kinds, tile_names, lat_list, lon_list, day_list, tier_list = [], [], [], [], [], [], [], []
-    source_tier_list = []
-    tile_meta = []
 
-    p_idx = 0
+    # Pass 1: lightweight header-only scan to get exact kept files & preallocation shape
+    kept_specs: list[tuple[str, str, str, str, np.ndarray, np.ndarray, np.ndarray]] = []
+    total_scenes = 0
     for fp in files:
-        z = np.load(fp, allow_pickle=False)
-        ctry = str(z["country"]).upper()
-        if ctry in excl or (incl is not None and ctry not in incl):
-            continue
-        src_tier = _classify_source_tier(fp)
-        kind_v = str(z["kind"]) if "kind" in z else ""
-        days = np.asarray(z["day"], dtype=np.int64)
-        tiers = np.asarray(z["curve_tier"], dtype=np.int16) if "curve_tier" in z else np.full(len(days), 60, np.int16)
-        keep_t = (tiers <= int(curve_dates)) if curve_dates is not None else np.ones(len(days), dtype=bool)
-        if keep_t.sum() < 4:
-            continue
+        with np.load(fp, allow_pickle=False) as z:
+            ctry = str(z["country"]).upper()
+            if ctry in excl or (incl is not None and ctry not in incl):
+                continue
+            days = np.asarray(z["day"], dtype=np.int64)
+            tiers = np.asarray(z["curve_tier"], dtype=np.int16) if "curve_tier" in z else np.full(len(days), 60, np.int16)
+            keep_t = (tiers <= int(curve_dates)) if curve_dates is not None else np.ones(len(days), dtype=bool)
+            if keep_t.sum() < 4:
+                continue
+            order = np.argsort(days[keep_t])
+            src_tier = _classify_source_tier(fp)
+            kind_v = str(z["kind"]) if "kind" in z else ""
+            kept_specs.append((fp, ctry, kind_v, src_tier, keep_t, order, days[keep_t][order]))
+            total_scenes += int(keep_t.sum())
 
-        order = np.argsort(days[keep_t])
-        X320 = z["X"][keep_t][order]
-        scl320 = z["scl"][keep_t][order]
-        Y_raw = z["Y"][keep_t][order].astype(np.float32) * S5P_SCALE_UMOL_MMOL[None, None, :, None, None]
-        days_t = days[keep_t][order]
-        tiers_t = tiers[keep_t][order]
-        sun_t = z["sun"][keep_t][order] if "sun" in z else np.full(len(days_t), 50.0, dtype=np.float32)
-        lat_v = float(z["lat"])
-        lon_v = float(z["lon"])
+    if total_scenes == 0:
+        raise ValueError("No valid tiles loaded.")
+
+    n_places = len(kept_specs)
+    X_arr = np.empty((total_scenes, N_BANDS_18, 80, 80), dtype=np.uint16)
+    S_arr = np.empty((total_scenes, N_BANDS_18, 20, 20), dtype=np.float32)
+    C_arr = np.empty((total_scenes, 20, 20), dtype=np.uint8)
+    Y_arr = np.empty((total_scenes, 6, 3, 20, 20), dtype=np.float32)
+    L20_arr = np.empty((total_scenes, N_BANDS_18, 20, 20), dtype=np.float16)
+    Hm_arr = np.empty((total_scenes, N_BANDS_18, 20, 20), dtype=np.float16)
+    Hs_arr = np.empty((total_scenes, N_BANDS_18, 20, 20), dtype=np.float16)
+    F_arr = np.empty((n_places, 36, 20, 20), dtype=np.float32)
+    fine_ok_arr = np.empty((total_scenes,), dtype=bool)
+    sun_arr = np.empty((total_scenes, 4), dtype=np.float32)
+    place_arr = np.empty((total_scenes,), dtype=np.int32)
+    ctry_arr = np.empty((total_scenes,), dtype="<U8")
+    kind_arr = np.empty((total_scenes,), dtype="<U16")
+    tname_arr = np.empty((total_scenes,), dtype="<U24")
+    lat_arr = np.empty((total_scenes,), dtype=np.float64)
+    lon_arr = np.empty((total_scenes,), dtype=np.float64)
+    day_arr = np.empty((total_scenes,), dtype=np.int64)
+    tier_arr = np.empty((total_scenes,), dtype=np.int16)
+    src_tier_arr = np.empty((total_scenes,), dtype="<U16")
+    tile_meta: list[dict[str, Any]] = []
+
+    # Pass 2: fill preallocated arrays one tile at a time (zero temporary concat copies)
+    pos = 0
+    for p_idx, (fp, ctry, kind_v, src_tier, keep_t, order, days_t) in enumerate(kept_specs):
+        T_t = len(days_t)
+        sl = slice(pos, pos + T_t)
         tname = os.path.basename(fp)[2:-4]
+        with np.load(fp, allow_pickle=False) as z:
+            X320 = z["X"][keep_t][order]
+            scl320 = z["scl"][keep_t][order]
+            Y_raw = z["Y"][keep_t][order].astype(np.float32) * S5P_SCALE_UMOL_MMOL[None, None, :, None, None]
+            tiers_t = (np.asarray(z["curve_tier"], dtype=np.int16) if "curve_tier" in z else np.full(len(keep_t), 60, np.int16))[keep_t][order]
+            sun_t = z["sun"][keep_t][order] if "sun" in z else np.full(T_t, 50.0, dtype=np.float32)
+            lat_v = float(z["lat"])
+            lon_v = float(z["lon"])
 
         X80, S20, C20 = _block_mean_and_spread(X320, scl320, min_cell_valid_frac=min_cell_valid_frac)
         m80 = (X80 > 0).all(axis=1, keepdims=True)
         x80_log = np.where(m80, np.log(np.maximum(X80.astype(np.float32), 1.0) / 40000.0), np.nan)
-        k20 = m80.reshape(len(days_t), 1, 20, 4, 20, 4).sum(axis=(3, 5))
+        k20 = m80.reshape(T_t, 1, 20, 4, 20, 4).sum(axis=(3, 5))
         L20 = np.where(
             k20 >= 8,
-            np.nansum(np.where(m80, x80_log, 0.0).reshape(len(days_t), N_BANDS_18, 20, 4, 20, 4), axis=(3, 5)) / np.maximum(k20, 1),
+            np.nansum(np.where(m80, x80_log, 0.0).reshape(T_t, N_BANDS_18, 20, 4, 20, 4), axis=(3, 5)) / np.maximum(k20, 1),
             np.nan,
         ).astype(np.float32)
 
         use_img = (C20 > 0).mean(axis=(1, 2)) >= 0.25
         Hm, Hs, _ = causal_history(L20, dates_np(days_t), use_img)
         F_map, fine_last = _causal_fine_detail_from_320(X320, scl320, days_t)
-        sun_mat = sun_inputs(sun_t, np.full(len(days_t), lat_v), days_t)
-
-        # LightGBM cell table inputs: [L20(18), around5x5(18), tile_mean(18), Hm(18), L20-Hm(18), sun(4)] = 94 feats
-        W20 = _around_5x5(L20)
-        G20 = np.nanmean(L20, axis=(2, 3), keepdims=True)
-        G20_b = np.broadcast_to(G20, L20.shape)
-        sun_b = np.broadcast_to(sun_mat[:, :, None, None], (len(days_t), 4, 20, 20))
-        lgbm_X = np.concatenate([L20, W20, G20_b, Hm, L20 - Hm, sun_b], axis=1).astype(np.float32)
-
-        # Mask subcells where C20 == 0 out of training/scoring targets
+        sun_mat = sun_inputs(sun_t, np.full(T_t, lat_v), days_t)
         valid_cell = C20 > 0
-        Y_masked = np.where(valid_cell[:, None, None, :, :], Y_raw, np.nan)
 
-        T_t = len(days_t)
-        X80_all.append(X80)
-        S20_all.append(S20)
-        C20_all.append(C20)
-        Y_all.append(Y_masked)
-        Hm_all.append(Hm.astype(np.float16))
-        Hs_all.append(Hs.astype(np.float16))
-        F_all.append(F_map)
-        fine_ok_all.append(days_t > fine_last)
-        sun_all.append(sun_mat)
-        lgbm_blocks.append(lgbm_X)
-
-        place_ids.append(np.full(T_t, p_idx, dtype=np.int32))
-        countries.append(np.full(T_t, ctry, dtype="<U8"))
-        kinds.append(np.full(T_t, kind_v, dtype="<U16"))
-        tile_names.append(np.full(T_t, tname, dtype="<U24"))
-        lat_list.append(np.full(T_t, lat_v, dtype=np.float64))
-        lon_list.append(np.full(T_t, lon_v, dtype=np.float64))
-        day_list.append(days_t)
-        tier_list.append(tiers_t)
-        source_tier_list.append(np.full(T_t, src_tier, dtype="<U16"))
+        X_arr[sl] = X80
+        S_arr[sl] = S20
+        C_arr[sl] = C20
+        Y_arr[sl] = np.where(valid_cell[:, None, None, :, :], Y_raw, np.nan)
+        L20_arr[sl] = L20.astype(np.float16)
+        Hm_arr[sl] = Hm.astype(np.float16)
+        Hs_arr[sl] = Hs.astype(np.float16)
+        F_arr[p_idx] = F_map
+        fine_ok_arr[sl] = days_t > fine_last
+        sun_arr[sl] = sun_mat
+        place_arr[sl] = p_idx
+        ctry_arr[sl] = ctry
+        kind_arr[sl] = kind_v
+        tname_arr[sl] = tname
+        lat_arr[sl] = lat_v
+        lon_arr[sl] = lon_v
+        day_arr[sl] = days_t
+        tier_arr[sl] = tiers_t
+        src_tier_arr[sl] = src_tier
         tile_meta.append({"place": p_idx, "tile": tname, "country": ctry, "kind": kind_v, "source_tier": src_tier, "lat": lat_v, "lon": lon_v, "n_dates": T_t})
-        p_idx += 1
+        pos += T_t
 
-    if not X80_all:
-        raise ValueError("No valid tiles loaded.")
-
-    def _cat_clear(lst: list[np.ndarray]) -> np.ndarray:
-        arr = np.concatenate(lst, axis=0)
-        lst.clear()
-        return arr
-
-    out: dict[str, Any] = {
-        "X": _cat_clear(X80_all),
-        "S": _cat_clear(S20_all),
-        "C": _cat_clear(C20_all),
-        "Y": _cat_clear(Y_all),
-        "Hm": _cat_clear(Hm_all),
-        "Hs": _cat_clear(Hs_all),
-        "F": np.stack(F_all, axis=0),  # (n_places, 36, 20, 20)
-        "fine_ok": _cat_clear(fine_ok_all),
-        "sun": _cat_clear(sun_all),
-        "lgbm_X": _cat_clear(lgbm_blocks),
-        "place": _cat_clear(place_ids),
-        "countries": _cat_clear(countries),
-        "kinds": _cat_clear(kinds),
-        "tile_ids": _cat_clear(tile_names),
-        "lat": _cat_clear(lat_list),
-        "lon": _cat_clear(lon_list),
-        "days": _cat_clear(day_list),
-        "curve_tier": _cat_clear(tier_list),
-        "source_tiers": _cat_clear(source_tier_list),
+    return {
+        "X": X_arr,
+        "S": S_arr,
+        "C": C_arr,
+        "Y": Y_arr,
+        "L20": L20_arr,
+        "Hm": Hm_arr,
+        "Hs": Hs_arr,
+        "F": F_arr,
+        "fine_ok": fine_ok_arr,
+        "sun": sun_arr,
+        "place": place_arr,
+        "countries": ctry_arr,
+        "kinds": kind_arr,
+        "tile_ids": tname_arr,
+        "lat": lat_arr,
+        "lon": lon_arr,
+        "days": day_arr,
+        "curve_tier": tier_arr,
+        "source_tiers": src_tier_arr,
         "tile_meta": tile_meta,
     }
-    F_all.clear()
-    return out
 
 
 def build_batch(ds: dict[str, Any], idx: np.ndarray, st: dict[str, torch.Tensor], dev: torch.device | str, train: bool, rng: np.random.Generator | None = None, hide_past: np.ndarray | None = None, label_cutoff_date: dt.date | None = dt.date(2024, 12, 31)) -> tuple[dict[str, torch.Tensor], torch.Tensor]:

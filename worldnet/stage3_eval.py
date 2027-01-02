@@ -127,7 +127,7 @@ def _extract_lgbm_selected_rows(
     ds: dict[str, Any],
     scene_idx: np.ndarray,
     picked_valid_idx: np.ndarray | None = None,
-    chunk_scenes: int = 512,
+    chunk_scenes: int = 256,
 ) -> np.ndarray:
     """
     Extract `(len(picked_valid_idx), 112)` float32 cell features in small scene chunks
@@ -263,16 +263,17 @@ def _fit_lgbm_and_season_with_early(
                 pick = picks[(g_idx, h_idx)]
                 pos_in_union = np.searchsorted(union_pick, pick)
                 lo, hi = np.percentile(Y_tr_scal[pick, h_idx, g_idx], (0.2, 99.8))
-                min_child = 300 if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
+                is_large = int(n_estimators) >= 400
+                min_child = (200 if is_large else 300) if len(pick) >= 3000 else max(5, min(50, len(pick) // 10))
                 mdl = lgb.LGBMRegressor(
                     n_estimators=n_estimators,
-                    learning_rate=0.05,
-                    num_leaves=47,
+                    learning_rate=(0.03 if is_large else 0.05),
+                    num_leaves=(63 if is_large else 47),
                     min_child_samples=min_child,
-                    subsample=0.7,
+                    subsample=(0.75 if is_large else 0.7),
                     subsample_freq=1,
                     colsample_bytree=0.5,
-                    reg_lambda=5.0,
+                    reg_lambda=(8.0 if is_large else 5.0),
                     n_jobs=(1 if os.name == "nt" else 4),
                     random_state=seed + 37 * f + 17 * g_idx + h_idx,
                     verbose=-1,
@@ -1409,14 +1410,16 @@ def _fit_solar_date_lgbm_cv(
     max_train_rows: int = 300_000,
     n_estimators: int = 250,
     seed: int = 2026,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]]:
     """Fit regularized LightGBM using ONLY solar geometry values and date across `kfolds`."""
     import lightgbm as lgb
 
     oof_val_s: list[np.ndarray] = []
+    early_sd_s_by_fold: dict[int, np.ndarray] = {}
     for f_info in kfolds["folds"]:
         f = int(f_info["fold"])
         tr_idx = np.asarray(f_info["train_idx"], dtype=np.int64)
+        es_idx = np.asarray(f_info["early_idx"], dtype=np.int64)
         va_idx = np.asarray(f_info["val_idx"], dtype=np.int64)
 
         valid_tr = ds["C"][tr_idx] > 0
@@ -1425,13 +1428,23 @@ def _fit_solar_date_lgbm_cv(
         Y_tr_scal = to_scale(Y_tr_phys.astype(np.float64), lib=np)
         place_tr = np.broadcast_to(ds["place"][tr_idx][:, None, None], valid_tr.shape)[valid_tr]
 
-        # Replicate per-scene 10 solar+date features onto valid subcells (no coordinates, no S2 bands)
         tr_scene_sd = extract_solar_date_scene_matrix(ds, tr_idx)
         va_scene_sd = extract_solar_date_scene_matrix(ds, va_idx)
         sc_pos_tr, _, _ = np.where(valid_tr)
         sc_pos_va, _, _ = np.where(valid_va)
         X_tr_sd = tr_scene_sd[sc_pos_tr]
         X_va_sd = va_scene_sd[sc_pos_va]
+
+        has_es = len(es_idx) > 0
+        if has_es:
+            valid_es = ds["C"][es_idx] > 0
+            es_scene_sd = extract_solar_date_scene_matrix(ds, es_idx)
+            sc_pos_es, _, _ = np.where(valid_es)
+            X_es_sd = es_scene_sd[sc_pos_es]
+            pred_es_s = np.full((len(X_es_sd), 6, 3), np.nan, dtype=np.float32)
+        else:
+            X_es_sd = np.empty((0, X_va_sd.shape[1]), dtype=np.float32)
+            pred_es_s = np.empty((0, 6, 3), dtype=np.float32)
 
         pred_va_s = np.full((len(X_va_sd), 6, 3), np.nan, dtype=np.float32)
         for g_idx in range(3):
@@ -1459,14 +1472,114 @@ def _fit_solar_date_lgbm_cv(
                 )
                 mdl.fit(X_tr_sd[pick], np.clip(y_s[pick], lo, hi))
                 pred_va_s[:, h_idx, g_idx] = mdl.predict(X_va_sd).astype(np.float32)
+                if has_es and len(X_es_sd) > 0:
+                    pred_es_s[:, h_idx, g_idx] = mdl.predict(X_es_sd).astype(np.float32)
 
-        del X_tr_sd, X_va_sd, Y_tr_phys, Y_tr_scal
+        del X_tr_sd, X_va_sd, X_es_sd, Y_tr_phys, Y_tr_scal
         gc.collect()
         oof_val_s.append(pred_va_s)
+        early_sd_s_by_fold[f] = pred_es_s
 
     sd_s = np.concatenate(oof_val_s, axis=0)
     sd_p = from_scale(np.clip(sd_s, -12.0, 12.0)).astype(np.float32)
-    return sd_p, sd_s
+    return sd_p, sd_s, early_sd_s_by_fold
+
+
+def _fit_and_apply_early_cal_blend(
+    early_wn_s: dict[int, np.ndarray],
+    early_lgb_s: dict[int, np.ndarray],
+    early_sd_s: dict[int, np.ndarray],
+    early_y_s: dict[int, np.ndarray],
+    val_wn_s: np.ndarray,
+    val_lgb_s: np.ndarray,
+    val_sd_s: np.ndarray,
+    fold_slices: list[tuple[int, slice]],
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """
+    Fit non-negative Ridge blend `[wn, lgb, sd, bias]` in `to_scale` space strictly on each fold's
+    `early_idx`, plus clipped 1D physical calibration (fixing sinh Jensen bias without val leaks).
+    """
+    from sklearn.linear_model import Ridge
+
+    cal_s = np.empty_like(val_wn_s, dtype=np.float32)
+    cal_p = np.empty_like(val_wn_s, dtype=np.float32)
+    weight_rows: list[dict[str, Any]] = []
+
+    for f_num, sl in fold_slices:
+        ew = early_wn_s.get(f_num)
+        el = early_lgb_s.get(f_num)
+        esd = early_sd_s.get(f_num)
+        ey = early_y_s.get(f_num)
+
+        vw = val_wn_s[sl]
+        vl = val_lgb_s[sl]
+        vsd = val_sd_s[sl]
+
+        out_fs = 0.5 * vw + 0.5 * vl
+        out_fp = from_scale(np.clip(out_fs, -12.0, 12.0)).astype(np.float32)
+
+        if ew is not None and len(ew) >= 40:
+            ey_phys = from_scale(np.clip(ey.astype(np.float64), -12.0, 12.0))
+            for g_idx, g_name in enumerate(GASES):
+                for h_idx, h_days in enumerate(HORIZONS_DAYS):
+                    ok = (
+                        np.isfinite(ey[:, h_idx, g_idx])
+                        & np.isfinite(ew[:, h_idx, g_idx])
+                        & np.isfinite(el[:, h_idx, g_idx])
+                        & np.isfinite(esd[:, h_idx, g_idx])
+                    )
+                    if int(ok.sum()) < 40:
+                        continue
+                    X_es = np.column_stack([ew[ok, h_idx, g_idx], el[ok, h_idx, g_idx], esd[ok, h_idx, g_idx]])
+                    y_es = ey[ok, h_idx, g_idx]
+                    mdl = Ridge(alpha=50.0, positive=True).fit(X_es, y_es)
+                    w = mdl.coef_.astype(np.float64)
+                    b = float(mdl.intercept_)
+                    if float(w.sum()) <= 1e-6:
+                        w = np.array([0.5, 0.5, 0.0])
+                        b = 0.0
+                    # Blend strictly in to_scale space
+                    es_blend_s = np.clip(X_es @ w + b, -12.0, 12.0)
+                    va_blend_s = np.clip(
+                        w[0] * vw[:, h_idx, g_idx] + w[1] * vl[:, h_idx, g_idx] + w[2] * vsd[:, h_idx, g_idx] + b,
+                        -12.0,
+                        12.0,
+                    )
+                    out_fs[:, h_idx, g_idx] = va_blend_s.astype(np.float32)
+
+                    # Stabilized physical-space affine calibration (addresses sinh Jensen bias for NO2)
+                    es_b_p = 10.0 * np.sinh(es_blend_s) if g_idx == 0 else (
+                        150.0 * es_blend_s if g_idx == 1 else (10.0 * es_blend_s + 32.0)
+                    )
+                    va_b_p = 10.0 * np.sinh(va_blend_s) if g_idx == 0 else (
+                        150.0 * va_blend_s if g_idx == 1 else (10.0 * va_blend_s + 32.0)
+                    )
+                    yp_ok = ey_phys[ok, h_idx, g_idx]
+                    var_es = float(np.var(es_b_p))
+                    if var_es > 1e-8 and np.isfinite(yp_ok).all():
+                        p_mdl = Ridge(alpha=100.0).fit(es_b_p[:, None], yp_ok)
+                        slope = float(np.clip(p_mdl.coef_[0], 0.75, 1.35))
+                        bias_lim = 0.25 * max(float(np.std(yp_ok)), 1e-6)
+                        inter = float(np.clip(float(np.mean(yp_ok)) - slope * float(np.mean(es_b_p)), -bias_lim, bias_lim))
+                        out_fp[:, h_idx, g_idx] = (slope * va_b_p + inter).astype(np.float32)
+                    else:
+                        slope, inter = 1.0, 0.0
+                        out_fp[:, h_idx, g_idx] = va_b_p.astype(np.float32)
+
+                    weight_rows.append({
+                        "fold": int(f_num),
+                        "gas": g_name,
+                        "lead_days": int(h_days),
+                        "w_wn": round(float(w[0]), 4),
+                        "w_lgb": round(float(w[1]), 4),
+                        "w_sd": round(float(w[2]), 4),
+                        "bias_scale": round(float(b), 4),
+                        "phys_slope": round(float(slope), 4),
+                        "phys_inter": round(float(inter), 4),
+                    })
+        cal_s[sl] = out_fs
+        cal_p[sl] = out_fp
+    return cal_p, cal_s, weight_rows
 
 
 def _write_full_oof_predictions(
@@ -1700,7 +1813,7 @@ def run_matched_scaling_frozen_suite(
     all_loss_rows: list[dict[str, Any]] = []
     oof_exports: dict[str, Any] = {}
     total_device_s = 0.0
-    ordered_models = ("season_only", "solar_date_lgbm", "lightgbm_toscale_reg", "narrow_no_land", "mix_narrow_no_land")
+    ordered_models = ("season_only", "solar_date_lgbm", "lightgbm_toscale_reg", "narrow_no_land", "mix_narrow_no_land", "mix_early_cal")
 
     for sname in ("scale_85", "scale_250", "scale_all"):
         kf = nested["scale_kfolds"][sname]
@@ -1788,7 +1901,34 @@ def run_matched_scaling_frozen_suite(
         wn_dev_s = sum(float(fold_out[int(fi["fold"])]["elapsed_s"]) for fi in kf["folds"])
         wn_ep = round(float(np.mean([fold_out[int(fi["fold"])]["best_epoch"] for fi in kf["folds"]])), 1)
         total_device_s += wn_dev_s
+
+        # Predict WorldNet on fold-disjoint early_idx for leak-free mix calibration, then free state_dicts
+        early_wn_s_by_fold: dict[int, np.ndarray] = {}
+        dev_es = "cuda:0" if n_gpus >= 1 else "cpu"
+        for fi in kf["folds"]:
+            f_num = int(fi["fold"])
+            es_idx = np.asarray(fi["early_idx"], dtype=np.int64)
+            tr_idx = np.asarray(fi["train_idx"], dtype=np.int64)
+            if len(es_idx) > 0:
+                _, es_s, _ = predict_fold_cells(
+                    ds=ds,
+                    tr_idx=tr_idx,
+                    eval_idx=es_idx,
+                    state_dict=fold_out[f_num]["state_dict"],
+                    variant=nnl_var,
+                    device=dev_es,
+                    batch_size=24,
+                    probe="total",
+                    seed=seed + f_num,
+                    label_cutoff_date=cutoff_date,
+                )
+                early_wn_s_by_fold[f_num] = es_s
+            else:
+                early_wn_s_by_fold[f_num] = np.empty((0, 6, 3), dtype=np.float32)
+
         del fold_out
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         gc.collect()
 
         # Fit LightGBM, SeasonOnly, and Solar+Date LightGBM on the exact same fold train/val sets
@@ -1797,10 +1937,21 @@ def run_matched_scaling_frozen_suite(
         t_lgb_wall = round(time.perf_counter() - t_lgb0, 2)
 
         t_sd0 = time.perf_counter()
-        sd_p, sd_s = _fit_solar_date_lgbm_cv(ds, kf, max_train_rows=max_lgbm_rows, n_estimators=lgbm_estimators, seed=seed)
+        sd_p, sd_s, early_sd_s_by_fold = _fit_solar_date_lgbm_cv(ds, kf, max_train_rows=max_lgbm_rows, n_estimators=min(lgbm_estimators, 300), seed=seed)
         t_sd_wall = round(time.perf_counter() - t_sd0, 2)
 
         mix_p, mix_s = _mix_predictions(wn_s, lgb_res["lgb_scal"], wn_weight=0.5)
+        cal_p, cal_s, cal_weights = _fit_and_apply_early_cal_blend(
+            early_wn_s=early_wn_s_by_fold,
+            early_lgb_s=lgb_res["early_lgb_s_by_fold"],
+            early_sd_s=early_sd_s_by_fold,
+            early_y_s=lgb_res["early_y_s_by_fold"],
+            val_wn_s=wn_s,
+            val_lgb_s=lgb_res["lgb_scal"],
+            val_sd_s=sd_s,
+            fold_slices=fold_slices,
+        )
+        (out_path / f"early_cal_weights_{sname}.json").write_text(json.dumps(cal_weights, indent=2), encoding="utf-8")
 
         oof_store: dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {
             "season_only": (lgb_res["sea_phys"], lgb_res["sea_scal"], {"wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
@@ -1808,6 +1959,7 @@ def run_matched_scaling_frozen_suite(
             "lightgbm_toscale_reg": (lgb_res["lgb_phys"], lgb_res["lgb_scal"], {"wall_s": t_lgb_wall, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
             "narrow_no_land": (wn_p, wn_s, {"wall_s": round(time.perf_counter() - t_wn0, 2), "device_gpu_s": round(wn_dev_s, 2), "mean_best_epoch": wn_ep}),
             "mix_narrow_no_land": (mix_p, mix_s, {"wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
+            "mix_early_cal": (cal_p, cal_s, {"wall_s": 0.0, "device_gpu_s": 0.0, "mean_best_epoch": 0.0}),
         }
 
         # Score summary & per-lead against season_only & solar_date_lgbm
@@ -1864,7 +2016,7 @@ def run_matched_scaling_frozen_suite(
         pd.DataFrame(all_per_lead_rows).to_csv(out_path / "scaling_per_lead.csv", index=False)
         pd.DataFrame(all_loss_rows).to_csv(out_path / "scaling_loss_curves.csv", index=False)
 
-        del oof_store, y_oof_phys, y_oof_scal, tiles_oof, oof_sc, oof_cy, oof_cx, oof_f, lgb_res, sd_p, sd_s, wn_p, wn_s, mix_p, mix_s
+        del oof_store, y_oof_phys, y_oof_scal, tiles_oof, oof_sc, oof_cy, oof_cx, oof_f, lgb_res, sd_p, sd_s, wn_p, wn_s, mix_p, mix_s, cal_p, cal_s, early_wn_s_by_fold, early_sd_s_by_fold
         gc.collect()
 
     return {
